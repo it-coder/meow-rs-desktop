@@ -4348,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "meow-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "meow-desktop-core",
@@ -4358,7 +4358,7 @@ dependencies = [
 
 [[package]]
 name = "meow-desktop-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "futures-util",
