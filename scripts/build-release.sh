@@ -7,6 +7,10 @@ case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;;
 esac
 
+if [ "$(uname -s)" = "Darwin" ] && [ "${MEOW_DESKTOP_MACOS_UNIVERSAL:-0}" = "1" ]; then
+    exec "$ROOT/scripts/build-macos-universal.sh"
+fi
+
 echo "==> Building meow sidecar (release)"
 (cd "$ROOT/meow-rs" && cargo build --release --locked -p meow-app --bin meow)
 

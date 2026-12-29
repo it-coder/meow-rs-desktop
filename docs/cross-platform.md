@@ -8,11 +8,11 @@
 
 | 能力 | macOS | Windows | Linux |
 |---|---|---|---|
-| GPUI Kit 桌面 UI | 已验证（arm64） | GPUI/GPUI Kit 上游支持；本机未实机验收 | GPUI/GPUI Kit 上游支持；本机未实机验收 |
+| GPUI Kit 桌面 UI | arm64 已验证；x86_64/Universal 已交叉构建并校验架构，Intel 运行未在本机验收 | GPUI/GPUI Kit 上游支持；本机未实机验收 | GPUI/GPUI Kit 上游支持；本机未实机验收 |
 | 常驻 `meow` 内核、档案/节点/规则/连接/日志 | 已验证 | 同一 Rust Core；核心 crate 已通过 Windows 目标交叉检查 | 同一 Rust Core；核心 crate 已通过 Linux 目标交叉检查 |
 | 随包 sidecar 解析 | 同目录 `meow` | 同目录 `meow.exe` | 同目录 `meow` |
 | 内置 geodata 种子 | `Contents/Resources/geodata` 或同目录 `geodata` | 同目录 `geodata` | 同目录 `geodata` |
-| 系统代理后端 | `networksetup`（HTTP/HTTPS/SOCKS + bypass，多网络服务，真实写入/恢复已在未启用服务验证） | WinINET 注册表（`ProxyEnable`/`ProxyServer`/`ProxyOverride`，单用户） | GNOME `gsettings`（`org.gnome.system.proxy` + 子 schema，原始键值快照） |
+| 系统代理后端 | `networksetup`（HTTP/HTTPS/SOCKS + bypass，多网络服务，真实写入/恢复已在 arm64 未启用服务验证；Intel 使用同一后端代码） | WinINET 注册表（`ProxyEnable`/`ProxyServer`/`ProxyOverride`，单用户） | GNOME `gsettings`（`org.gnome.system.proxy` + 子 schema，原始键值快照） |
 | 系统代理快照/恢复/手动修改保护/崩溃恢复 | 已验证 | 核心控制器共用；WinINET 解析/构建有跨平台单元测试，真实注册表 I/O 未在 Windows 运行 | 核心控制器共用；GSettings 解析/构建有跨平台单元测试，真实 `gsettings` 未在 Linux 运行 |
 | 退出信号 | SIGINT/SIGTERM | 控制台 Ctrl+C/Ctrl+Break（`tokio::signal::ctrl_c`）+ 窗口关闭 | SIGINT/SIGTERM |
 | 窗口关闭 → 恢复系统代理并停止内核 | 已验证 | 共用 GPUI 关闭钩子 | 共用 GPUI 关闭钩子 |
@@ -100,6 +100,23 @@ pub trait SystemProxyBackend: Send + Sync {
 
 Linux 启动项 `Exec=meow-desktop` 要求 `meow-desktop` 在 `PATH` 中或从解包目录直接运行（`./meow-desktop`）；`StartupWMClass=io.meow.desktop` 与窗口 `app_id` 一致。Windows/Linux 打包脚本均未在本机（macOS）实际执行过目标平台构建，属于交付到对应 CI/开发机后的验收项。
 
+### 2.7 macOS Intel（x86_64）与 Universal
+
+- **代码层没有 arm64 专属假设**：根工程 `rust-toolchain.toml` 只固定版本 `1.100.1` 不固定架构；`meow-rs` 的上游 CI 构建矩阵本身包含 `x86_64-apple-darwin` 与 `aarch64-apple-darwin`；GPUI Kit / GPUI 0.3 为通用 macOS 依赖；系统代理使用 `networksetup`，无 `aarch64` 汇编或 Apple Silicon 专属 API。
+- **在 Intel Mac 上原生构建**：直接运行 `./scripts/build-release.sh`（或 `./scripts/dev.sh`）即用本机 `x86_64-apple-darwin` 生成 Intel 内核、桌面端与 `.app`；`package-macos.sh` 通过 `lipo -archs` 自动生成 `meow-desktop-<version>-macos-x64.zip`。
+- **在 Apple Silicon 上原生构建**：现有流程输出 arm64，生成 `-macos-arm64.zip`。
+- **Universal（同时包含 arm64 + x86_64）**：
+
+  ```bash
+  rustup target add x86_64-apple-darwin   # Intel Mac 上改为 aarch64-apple-darwin
+  ./scripts/build-macos-universal.sh
+  # 或：MEOW_DESKTOP_MACOS_UNIVERSAL=1 ./scripts/build-release.sh
+  ```
+
+  `build-macos-universal.sh` 分别对两个目标构建 `meow` 与 `meow-desktop`，用 `lipo -create` 合并两个二进制（sidecar 与桌面端均须同时含两种架构），随后调用 `package-macos.sh`。`package-macos.sh` 会校验 `meow` 与 `meow-desktop` 的架构集合一致，避免出现“主程序 Universal、sidecar 单架构”的坏包，并输出 `meow-desktop-<version>-macos-universal.zip`。
+- **最低系统版本**：Bundle `LSMinimumSystemVersion` 为 13.0；即支持运行 macOS 13+ 的 Intel Mac（以及 Apple Silicon）。更老且无法升级到 macOS 13 的 Intel 机型不在当前支持范围。
+- **签名**：ad-hoc 签名会同时覆盖 Universal 内的两个架构 slice；正式分发仍需 Developer ID 签名 + 公证与 Universal 二进制。
+
 ## 3. 验证记录
 
 ### 3.1 已执行并通过
@@ -122,6 +139,23 @@ cargo check -p meow-desktop-core --target x86_64-unknown-linux-gnu --all-targets
 通过（零 warning）。验证了 `LinuxGnomeSystemProxyBackend` 与 Linux 条件编译路径。
 
 - **macOS 回归**：已有系统代理/常驻内核/UI 测试继续通过；macOS 后端真实读写恢复仅在未启用的 Thunderbolt Bridge 上执行且已恢复（见 `always-on-validation.md`）。
+- **Intel macOS 交叉构建与 Universal 产物（本机 Apple Silicon，Rust 1.100.1）**：
+
+  ```text
+  cargo check -p meow-desktop-core --target x86_64-apple-darwin --all-targets   # 通过，0 warning
+  cargo build --release --locked --target x86_64-apple-darwin -p meow-app --bin meow        # 通过（BoringSSL/quiche 等完整 release）
+  cargo build --release --locked --target x86_64-apple-darwin -p meow-desktop               # 通过（GPUI Kit 完整 release）
+  lipo -create target/release/meow-desktop target/x86_64-apple-darwin/release/meow-desktop  -> x86_64 + arm64
+  lipo -create meow-rs/target/release/meow meow-rs/target/x86_64-apple-darwin/release/meow  -> x86_64 + arm64
+  lipo -archs "dist/Meow Desktop.app/Contents/MacOS/meow"          -> x86_64 arm64
+  lipo -archs "dist/Meow Desktop.app/Contents/MacOS/meow-desktop"  -> x86_64 arm64
+  codesign --verify --deep --strict --arch arm64  "dist/Meow Desktop.app"  -> ok
+  codesign --verify --deep --strict --arch x86_64 "dist/Meow Desktop.app"  -> ok
+  产物：dist/meow-desktop-0.1.0-macos-universal.zip（约 48 MB）；dist/meow-desktop-0.1.0-macos-arm64.zip（约 29 MB）
+  Universal App 在 arm64 主机实机启动：应用存活、自动拉起同包内 arm64 slice 的常驻 meow、退出无残留
+  ```
+
+  说明：本机未安装 Rosetta，`arch -x86_64` 返回 `Bad CPU type in executable`，因此 x86_64 slice 只完成了完整构建、lipo 架构校验与 x86_64 代码签名校验，未在本机实际执行；仍建议在一台实体 Intel Mac（macOS 13+）上执行一次启动、代理开关与节点页冒烟。
 - **脚本语法**：`bash -n` 校验 `scripts/build-release.sh`、`scripts/package-linux.sh`、`scripts/package-macos.sh`、`scripts/dev.sh`、`scripts/fetch-geodata.sh`。
 
 ### 3.2 未在本次环境验证 / 已知限制
@@ -131,6 +165,7 @@ cargo check -p meow-desktop-core --target x86_64-unknown-linux-gnu --all-targets
 - **Windows 系统代理真实写入**：注册表 I/O 与 `InternetSetOptionW` 刷新需在 Windows 上实测（包括恢复、管理员/受限账户、已有 PAC 设置、UAC 上下文）；当前只验证了平台无关解析与构建和交叉类型检查。
 - **Linux GNOME 系统代理真实写入**：`gsettings` 读取/写入/恢复需在 GNOME 会话实机测试；不同 GNOME 版本的 `org.gnome.system.proxy.*` key 集合可能不同，后端已按 schema 实际存在 key 适配，但仍需实机验收。KDE/XFCE 暂不支持自动系统代理。
 - **Windows/Linux 打包脚本**未在目标系统执行；Windows 包未做代码签名，Linux 包未做 AppImage/deb/rpm/Flatpak。
+- **macOS Intel 运行验收**：本机为 Apple Silicon 且无 Rosetta，Intel slice 的 GPU/Metal 渲染、原生文件选择器、`networksetup` 系统代理实际切换需在实体 Intel Mac 上确认；架构与签名层面已通过上述检查。
 - 保留原有平台限制：无 TUN、托盘、开机自启、后台常驻；不遵守系统代理的应用（终端等）不会自动被接管；**关闭代理后本地端口仍监听**（方案 A 语义）。
 - Windows/Linux 的 UI 文案、图标（Windows exe 资源图标未嵌入）、文件选择器体验需实机确认。
 

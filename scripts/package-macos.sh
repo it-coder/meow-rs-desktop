@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/dist/Meow Desktop.app"
+VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT/Cargo.toml")"
 
 if [ ! -x "$ROOT/dist/meow-desktop" ] || [ ! -x "$ROOT/dist/meow" ]; then
     echo "Build the release binaries first with scripts/build-release.sh" >&2
@@ -66,4 +67,24 @@ if command -v codesign >/dev/null 2>&1; then
     codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 fi
 
+DESKTOP_ARCHS="$(lipo -archs "$APP/Contents/MacOS/meow-desktop" | xargs)"
+MEOW_ARCHS="$(lipo -archs "$APP/Contents/MacOS/meow" | xargs)"
+if [ "$DESKTOP_ARCHS" != "$MEOW_ARCHS" ]; then
+    echo "Architecture mismatch: desktop=[$DESKTOP_ARCHS], meow=[$MEOW_ARCHS]." >&2
+    echo "Build both for the same host/target, or use scripts/build-macos-universal.sh." >&2
+    exit 1
+fi
+case "$DESKTOP_ARCHS" in
+    *arm64*x86_64*|*x86_64*arm64*) ARCH_LABEL="universal" ;;
+    *arm64*) ARCH_LABEL="arm64" ;;
+    *x86_64*) ARCH_LABEL="x64" ;;
+    *) ARCH_LABEL="$(printf '%s' "$DESKTOP_ARCHS" | tr ' ' '-')" ;;
+esac
+
+ZIP="$ROOT/dist/meow-desktop-${VERSION}-macos-${ARCH_LABEL}.zip"
+rm -f "$ZIP"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+
 echo "Bundled: $APP"
+echo "Architectures: $DESKTOP_ARCHS"
+echo "Archive: $ZIP"

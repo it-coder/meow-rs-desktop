@@ -5,9 +5,11 @@ use crate::api::{ApiClient, merge_proxies, parse_connections, parse_log, parse_t
 use crate::profile::{
     DesktopPaths, ProfileStore, SettingsFile, seed_geodata, validate_profile_yaml,
 };
+#[cfg(debug_assertions)]
+use crate::system_proxy::SimulatedSystemProxyBackend;
 use crate::system_proxy::{
-    SimulatedSystemProxyBackend, SystemProxyBackend, SystemProxyController,
-    default_system_proxy_backend, system_proxy_platform_label,
+    SystemProxyBackend, SystemProxyController, default_system_proxy_backend,
+    system_proxy_platform_label,
 };
 use crate::types::{
     AppSnapshot, Command, ConfigSummary, ConnectionView, ConnectionsBatch, CoreEvent, CorePhase,

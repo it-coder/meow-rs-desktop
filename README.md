@@ -1,9 +1,9 @@
 # Meow Desktop
 
-基于 [meow-rs](meow-rs/) 内核与 Rust + [GPUI Kit](https://gpui-kit.com) 的跨平台原生桌面代理，支持 macOS、Windows 与 Linux（GNOME 系统代理）。
+基于 [meow-rs](meow-rs/) 内核与 Rust + [GPUI Kit](https://gpui-kit.com) 的跨平台原生桌面代理，支持 macOS（Apple Silicon 与 Intel，可构建 Universal）、Windows 与 Linux（GNOME 系统代理）。
 没有 WebView、没有 Electron：界面由原生 GPU 渲染路径绘制，代理数据面完全复用 `meow-rs`。
 
-> 平台验证状态见 [跨平台支持说明](docs/cross-platform.md)：macOS arm64 已完成实机验证；Windows / Linux 已完成核心代码交叉编译检查，尚未在对应系统上做运行时验收。
+> 平台验证状态见 [跨平台支持说明](docs/cross-platform.md)：macOS arm64 已完成实机验证，Intel（x86_64）与 Universal 产物在本机完成交叉构建/架构校验；Windows / Linux 已完成核心代码交叉编译检查，尚未在对应系统上做运行时验收。
 
 ![Meow Desktop 概览](docs/screenshot-overview.png)
 
@@ -39,7 +39,7 @@
 
 平台差异：
 
-- **macOS 13+**：Xcode Command Line Tools；已验证 macOS 15.7.1 arm64。
+- **macOS 13+**：Xcode Command Line Tools；支持 Apple Silicon（arm64）与 Intel（x86_64），已验证 macOS 15.7.1 arm64。Intel Mac 上直接运行 `scripts/build-release.sh` 会构建本机 x86_64 包；Apple Silicon 上可用 `MEOW_DESKTOP_MACOS_UNIVERSAL=1 ./scripts/build-release.sh` 构建同时包含 arm64 + x86_64 的 Universal `.app`/zip（需先 `rustup target add` 另一架构）。
 - **Windows 10/11 x64**：Visual Studio Build Tools（MSVC C++ 工作负载）或 MinGW-w64；GPUI on Windows 源码构建需要资源编译器（MSVC 下 `rc.exe`，MinGW 下 `windres`）。建议使用 PowerShell 脚本。
 - **Linux**：可用的图形会话及 GPUI/GPUI Kit 依赖的 X11/Wayland 开发库（如 `libxkbcommon`、`fontconfig`、Wayland/X11 相关开发包）；系统代理自动切换需要 GNOME 桌面与 `gsettings`（`glib2` 提供）。
 
@@ -79,7 +79,14 @@ Windows PowerShell：
 
 产物：
 
-- **macOS**：`dist/Meow Desktop.app`（bundle 内含同目录 `meow`、geodata、许可与 `THIRD_PARTY_NOTICES.md`），本机 ad-hoc 签名。
+- **macOS**：`dist/Meow Desktop.app`（bundle 内含同目录 `meow`、geodata、许可与 `THIRD_PARTY_NOTICES.md`），本机 ad-hoc 签名；按二进制架构生成 `dist/meow-desktop-<version>-macos-arm64.zip`、`-macos-x64.zip` 或 `-macos-universal.zip`。Universal 构建：
+
+  ```bash
+  rustup target add x86_64-apple-darwin   # Apple Silicon 上需要额外安装；Intel 上改为 aarch64-apple-darwin
+  MEOW_DESKTOP_MACOS_UNIVERSAL=1 ./scripts/build-release.sh
+  # 或直接：./scripts/build-macos-universal.sh
+  lipo -archs "dist/Meow Desktop.app/Contents/MacOS/meow-desktop"   # 应输出 x86_64 arm64
+  ```
 - **Linux**：`dist/meow-desktop-<version>-linux-<arch>.tar.gz`（含 `meow-desktop`、`meow`、`geodata/`、`licenses/`、`.desktop` 启动项与 PNG 图标）。
 - **Windows**：`dist/meow-desktop-<version>-windows-x64.zip`（含 `meow-desktop.exe`、`meow.exe`、`geodata/`、`licenses/`、通知文件与 PNG 图标）。
 - 构建脚本都会将 `meow` 与 `meow-desktop` 放在同一目录，桌面端启动时会自动找到同目录的 sidecar 与 geodata。
@@ -177,6 +184,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 # 核心 crate 的 Windows / Linux 交叉类型检查（本机 macOS 交叉验证；需先 rustup target add 对应目标）
 cargo check -p meow-desktop-core --target x86_64-pc-windows-gnu --all-targets
 cargo check -p meow-desktop-core --target x86_64-unknown-linux-gnu --all-targets
+cargo check -p meow-desktop-core --target x86_64-apple-darwin --all-targets
 ```
 
 ### 用 GPUI Kit driver 做启动验证
@@ -209,6 +217,7 @@ PY
 - **不遵守系统代理的应用**：终端工具、部分游戏/客户端不会自动走系统代理；需要后续 TUN 模式。关闭代理后本地 Mixed/HTTP/SOCKS 端口仍在监听，手动配置的软件仍可使用，界面会提示。
 - **Linux 桌面差异**：系统代理自动开关只支持 GNOME 的 `gsettings` 会话；KDE/XFCE、无 `gsettings` 或缺少 GNOME schema 的环境会显示明确的“不支持”错误，本地端口和手动代理仍然可用。
 - **Windows/Linux 运行时验收**：本需求分支在 macOS 上完成了核心 crate 的 Windows（`x86_64-pc-windows-gnu`）与 Linux（`x86_64-unknown-linux-gnu`）交叉类型检查、解析器单元测试；Windows UI 交叉检查受本机缺少 `windres` 资源编译器限制，Linux/Windows 的完整 GUI、系统代理实际写入与安装包均尚未在对应系统上实机验收，详见 [跨平台支持说明](docs/cross-platform.md)。
+- **macOS Intel 运行时验收**：代码与依赖均为架构无关，`meow-rs` 上游 CI 已包含 `x86_64-apple-darwin`；本机（Apple Silicon）已完成 Intel 目标的编译/Universal 合并与 `lipo` 架构校验。由于本机未安装 Rosetta，也没有实体 Intel Mac，Intel slice 的实际运行（GPU 渲染、系统代理写入）仍需在 Intel Mac 上验收，详见 [跨平台支持说明](docs/cross-platform.md)。
 - **需要认证的既有系统代理**：为避免丢失凭据，检测到认证代理时会拒绝接管并提示先在系统设置关闭。
 - **Surge 脚本、模块、MITM、外部 SIP003 插件、自定义 listeners、额外控制端口**：MVP 导入/启动校验直接拒绝；不会静默执行。
 - **订阅管理页与规则编辑 UI**：内核 REST API 已具备，桌面端当前提供档案导入、只读规则视图与 Provider 节点合并展示。
