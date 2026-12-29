@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  lint-and-test:
+    name: Linux build, lint and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout (with meow-rs submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc g++ clang libclang-dev cmake pkg-config perl \
+            libfontconfig-dev libwayland-dev libwebkit2gtk-4.1-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev \
+            libasound2-dev vulkan-validationlayers libvulkan1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            meow-rs -> meow-rs/target
+          cache-on-failure: true
+
+      - name: Build meow sidecar (debug)
+        working-directory: meow-rs
+        run: cargo build --locked -p meow-app --bin meow
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests (unit + real-sidecar integration on Linux)
+        run: cargo test --workspace
+
+  cross-check-core:
+    name: Core cross-target check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout (with meow-rs submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain and cross targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-gnu,x86_64-apple-darwin
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: core-cross-${{ hashFiles('Cargo.lock', 'crates/meow-desktop-core/Cargo.toml') }}
+
+      - name: Check core for Windows and Intel macOS
+        run: |
+          cargo check -p meow-desktop-core --target x86_64-pc-windows-gnu --all-targets
+          cargo check -p meow-desktop-core --target x86_64-apple-darwin --all-targets

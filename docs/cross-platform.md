@@ -114,7 +114,7 @@ Linux 启动项 `Exec=meow-desktop` 要求 `meow-desktop` 在 `PATH` 中或从�
   ```
 
   `build-macos-universal.sh` 分别对两个目标构建 `meow` 与 `meow-desktop`，用 `lipo -create` 合并两个二进制（sidecar 与桌面端均须同时含两种架构），随后调用 `package-macos.sh`。`package-macos.sh` 会校验 `meow` 与 `meow-desktop` 的架构集合一致，避免出现“主程序 Universal、sidecar 单架构”的坏包，并输出 `meow-desktop-<version>-macos-universal.zip`。
-- **最低系统版本**：Bundle `LSMinimumSystemVersion` 为 13.0；即支持运行 macOS 13+ 的 Intel Mac（以及 Apple Silicon）。更老且无法升级到 macOS 13 的 Intel 机型不在当前支持范围。
+- **最低系统版本**：GPUI Kit 1.2 官方安装文档要求 macOS 15 or later；Bundle `LSMinimumSystemVersion` 相应为 15.0。因此支持可运行 macOS 15+ 的 Intel Mac 及 Apple Silicon；无法升级到 macOS 15 的较老 Intel 机型不在当前支持范围（如需要支持旧系统需评估旧版 GPUI 或降级依赖并另行测试）。
 - **签名**：ad-hoc 签名会同时覆盖 Universal 内的两个架构 slice；正式分发仍需 Developer ID 签名 + 公证与 Universal 二进制。
 
 ## 3. 验证记录
@@ -155,7 +155,7 @@ cargo check -p meow-desktop-core --target x86_64-unknown-linux-gnu --all-targets
   Universal App 在 arm64 主机实机启动：应用存活、自动拉起同包内 arm64 slice 的常驻 meow、退出无残留
   ```
 
-  说明：本机未安装 Rosetta，`arch -x86_64` 返回 `Bad CPU type in executable`，因此 x86_64 slice 只完成了完整构建、lipo 架构校验与 x86_64 代码签名校验，未在本机实际执行；仍建议在一台实体 Intel Mac（macOS 13+）上执行一次启动、代理开关与节点页冒烟。
+  说明：本机未安装 Rosetta，`arch -x86_64` 返回 `Bad CPU type in executable`，因此 x86_64 slice 只完成了完整构建、lipo 架构校验与 x86_64 代码签名校验，未在本机实际执行；仍建议在一台实体 Intel Mac（macOS 15+）上执行一次启动、代理开关与节点页冒烟。
 - **脚本语法**：`bash -n` 校验 `scripts/build-release.sh`、`scripts/package-linux.sh`、`scripts/package-macos.sh`、`scripts/dev.sh`、`scripts/fetch-geodata.sh`。
 
 ### 3.2 未在本次环境验证 / 已知限制

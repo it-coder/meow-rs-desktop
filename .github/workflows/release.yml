@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  preflight:
+    name: Version / tag preflight
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::could not read workspace version from Cargo.toml"
+            exit 1
+          fi
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version '${version}' (expected tag v${version}). Bump Cargo.toml, run cargo update -w, commit, then tag."
+            exit 1
+          fi
+          echo "Release version: ${version}"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-universal
+            os: macos-latest
+            kind: macos
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            kind: linux
+          - name: windows-x64
+            os: windows-latest
+            kind: windows
+    steps:
+      - name: Checkout (with meow-rs submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install Linux build dependencies
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc g++ clang libclang-dev cmake pkg-config perl \
+            libfontconfig-dev libwayland-dev libwebkit2gtk-4.1-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev \
+            libasound2-dev vulkan-validationlayers libvulkan1
+
+      - name: Install NASM for BoringSSL (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "$env:ProgramFiles\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Rust toolchain (macOS Universal targets)
+        if: matrix.kind == 'macos'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install Rust toolchain
+        if: matrix.kind != 'macos'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            meow-rs -> meow-rs/target
+          key: release-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'meow-rs/Cargo.lock') }}
+          cache-on-failure: true
+
+      - name: Build and package (macOS Universal)
+        if: matrix.kind == 'macos'
+        run: ./scripts/build-macos-universal.sh
+
+      - name: Build and package (Linux x86_64)
+        if: matrix.kind == 'linux'
+        run: ./scripts/build-release.sh
+
+      - name: Build and package (Windows x64)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: .\scripts\build-release.ps1
+
+      - name: Smoke-check binaries
+        if: matrix.kind != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./dist/meow --version
+          if [ "${{ matrix.kind }}" = "macos" ]; then
+            echo "meow desktop archs: $(lipo -archs dist/meow-desktop)"
+            echo "meow sidecar archs: $(lipo -archs dist/meow)"
+            for arch in arm64 x86_64; do
+              lipo dist/meow-desktop -verify_arch "$arch"
+              lipo dist/meow -verify_arch "$arch"
+            done
+          fi
+          ls -lh dist/*.zip dist/*.tar.gz 2>/dev/null || true
+
+      - name: Smoke-check binaries (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          & .\dist\meow.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "meow.exe --version failed" }
+          Get-ChildItem .\dist\*.zip | Format-Table Name, Length
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: meow-desktop-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --title "Meow Desktop ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag

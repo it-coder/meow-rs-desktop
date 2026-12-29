@@ -39,7 +39,7 @@
 
 平台差异：
 
-- **macOS 13+**：Xcode Command Line Tools；支持 Apple Silicon（arm64）与 Intel（x86_64），已验证 macOS 15.7.1 arm64。Intel Mac 上直接运行 `scripts/build-release.sh` 会构建本机 x86_64 包；Apple Silicon 上可用 `MEOW_DESKTOP_MACOS_UNIVERSAL=1 ./scripts/build-release.sh` 构建同时包含 arm64 + x86_64 的 Universal `.app`/zip（需先 `rustup target add` 另一架构）。
+- **macOS 15+**（遵循 GPUI Kit 1.2 的官方要求，已验证 macOS 15.7.1 arm64）：Xcode Command Line Tools；支持 Apple Silicon（arm64）与可运行 macOS 15+ 的 Intel（x86_64）。Intel Mac 上直接运行 `scripts/build-release.sh` 会构建本机 x86_64 包；Apple Silicon 上可用 `MEOW_DESKTOP_MACOS_UNIVERSAL=1 ./scripts/build-release.sh` 构建同时包含 arm64 + x86_64 的 Universal `.app`/zip（需先 `rustup target add` 另一架构）。
 - **Windows 10/11 x64**：Visual Studio Build Tools（MSVC C++ 工作负载）或 MinGW-w64；GPUI on Windows 源码构建需要资源编译器（MSVC 下 `rc.exe`，MinGW 下 `windres`）。建议使用 PowerShell 脚本。
 - **Linux**：可用的图形会话及 GPUI/GPUI Kit 依赖的 X11/Wayland 开发库（如 `libxkbcommon`、`fontconfig`、Wayland/X11 相关开发包）；系统代理自动切换需要 GNOME 桌面与 `gsettings`（`glib2` 提供）。
 
@@ -158,6 +158,12 @@ GPUI Kit / GPUI 主线程                后台 Tokio 运行时
 
 更完整的设计、阶段与风险见 [实施方案](docs/desktop-plan.md)、[内核常驻与系统代理开关方案](docs/always-on-kernel-plan.md)、[系统代理实现验证](docs/always-on-validation.md)、[跨平台支持说明](docs/cross-platform.md)；Phase 0 实测记录与之前的 Clash 配置修复见 [Phase 0 验证](docs/phase0-validation.md)。
 第三方数据/组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## GitHub Actions 发布流程
+
+- **CI**：`.github/workflows/ci.yml` 在 PR / `main` / `feat/**` 上运行 Linux 构建、`fmt`、`clippy -D warnings`、`cargo test --workspace`（含真实 sidecar 集成测试），并做 Core 的 Windows GNU / Intel macOS 交叉检查。
+- **Release**：推送 `v*` tag（且必须与根 `Cargo.toml` 版本一致）触发 `.github/workflows/release.yml`，并行构建 macOS Universal、Linux x86_64、Windows x64，生成 `SHA256SUMS.txt` 并用 `GITHUB_TOKEN` 创建 GitHub Release；`workflow_dispatch` 可只构建 artifacts 做演练。
+- 版本升级、tag 推送、签名限制（当前 macOS 为 ad-hoc、Windows 未 Authenticode 签名）与首次接入检查清单见 [发布流程文档](docs/release.md)。
 
 ## 测试与质量
 
