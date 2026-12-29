@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/meow-desktop-core",
+    "crates/meow-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+directories = "5"
+libc = "0.2"
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package]
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_platform_apple = { opt-level = 3 }
+resvg = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 8

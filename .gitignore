@@ -1,0 +1,8 @@
+/target
+/.cargo-home
+/.rustup
+/.app-build
+/.ocr-tmp
+/dist
+/.DS_Store
+*.log

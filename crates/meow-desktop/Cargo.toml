@@ -1,0 +1,18 @@
+[package]
+name = "meow-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Meow Desktop — a native Rust + GPUI Kit desktop client for meow-rs."
+
+[features]
+default = []
+# Development-only: lets a local harness drive the real window and capture
+# screenshots. Never enabled for distributed builds.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+gpui-kit = "=1.2.0"
+meow-desktop-core = { path = "../meow-desktop-core" }
+tokio.workspace = true
+time.workspace = true

@@ -1,0 +1,11 @@
+# Keep generated geodata, icons and screenshots byte-exact and out of text diffs.
+*.dat binary
+*.mmdb binary
+*.icns binary
+*.png binary
+
+# Developer scripts and project sources use LF on every platform.
+*.sh text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
