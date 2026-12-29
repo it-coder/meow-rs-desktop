@@ -216,6 +216,8 @@ async fn kernel_autostarts_and_stays_resident_across_stop_start_and_profiles() {
     })
     .await;
     let new_pid = switched.core.pid.expect("new kernel pid");
+    #[cfg(not(unix))]
+    let _ = new_pid;
     let new_config = switched.config.as_ref().expect("new config snapshot");
     assert_eq!(new_config.mode, "rule");
     assert!(
@@ -302,6 +304,7 @@ async fn cancels_autostart_while_launch_is_still_pending() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 unsafe fn libc_kill(pid: i32, signal: i32) -> i32 {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;

@@ -17,12 +17,16 @@ pub use profile::{
     sample_profile_yaml_with_port, seed_geodata, validate_profile_yaml,
 };
 pub use runtime::{DesktopCore, DesktopHandle, ShutdownToken, mode_label};
+#[cfg(target_os = "linux")]
+pub use system_proxy::LinuxGnomeSystemProxyBackend;
 #[cfg(target_os = "macos")]
 pub use system_proxy::MacOsSystemProxyBackend;
+#[cfg(target_os = "windows")]
+pub use system_proxy::WindowsSystemProxyBackend;
 pub use system_proxy::{
     DEFAULT_BYPASS_DOMAINS, PROXY_STATE_FILE, ProxyDisableOutcome, ProxyEnableOutcome,
     ProxySetting, SYSTEM_PROXY_HOST, ServiceProxyDesired, ServiceProxySnapshot,
     SimulatedSystemProxyBackend, SystemProxyBackend, SystemProxyController, SystemProxySnapshot,
-    default_system_proxy_backend, merge_bypass,
+    default_system_proxy_backend, merge_bypass, system_proxy_platform_label,
 };
 pub use types::*;

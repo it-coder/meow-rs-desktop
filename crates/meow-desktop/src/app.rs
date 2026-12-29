@@ -730,19 +730,19 @@ impl AppView {
             ),
             (CorePhase::Running, ProxyPhase::Enabling) => (
                 "正在开启代理",
-                "正在把 macOS 系统代理指向本地监听端口，请稍候…",
+                "正在把系统代理指向本地监听端口，请稍候…",
                 "正在开启…",
                 None,
             ),
             (CorePhase::Running, ProxyPhase::On) => (
                 "代理已生效",
-                "系统代理已指向本机内核。关闭代理会恢复开启前的 macOS 系统代理设置，内核继续运行。",
+                "系统代理已指向本机内核。关闭代理会恢复开启前的系统代理设置，内核继续运行。",
                 "关闭代理",
                 Some(false),
             ),
             (CorePhase::Running, ProxyPhase::Disabling) => (
                 "正在关闭代理",
-                "正在恢复开启前的 macOS 系统代理设置；内核保持运行。",
+                "正在恢复开启前的系统代理设置；内核保持运行。",
                 "正在关闭…",
                 None,
             ),

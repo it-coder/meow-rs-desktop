@@ -7,7 +7,7 @@ use crate::profile::{
 };
 use crate::system_proxy::{
     SimulatedSystemProxyBackend, SystemProxyBackend, SystemProxyController,
-    default_system_proxy_backend,
+    default_system_proxy_backend, system_proxy_platform_label,
 };
 use crate::types::{
     AppSnapshot, Command, ConfigSummary, ConnectionView, ConnectionsBatch, CoreEvent, CorePhase,
@@ -614,7 +614,10 @@ impl Actor {
         let summary = endpoint_summary(&endpoints);
         self.snapshot.proxy = ProxyStatus {
             phase: ProxyPhase::Enabling,
-            message: Some("正在写入 macOS 系统代理…".to_string()),
+            message: Some(format!(
+                "正在写入 {} 系统代理…",
+                system_proxy_platform_label()
+            )),
             endpoints: endpoints.clone(),
             services: Vec::new(),
             warnings: Vec::new(),
@@ -638,7 +641,8 @@ impl Actor {
                     NoticeLevel::Success,
                     "代理已生效",
                     format!(
-                        "已开启 macOS 系统代理：{summary}，接管 {} 个网络服务。内核继续在后台运行。",
+                        "已开启 {} 系统代理：{summary}，接管 {} 个网络服务。内核继续在后台运行。",
+                        system_proxy_platform_label(),
                         outcome.services.len()
                     ),
                 );
@@ -700,7 +704,8 @@ impl Actor {
                             NoticeLevel::Success,
                             "已关闭代理",
                             format!(
-                                "macOS 系统代理已恢复为开启前的设置（{restored} 个网络服务）；内核仍在运行，代理组与节点仍可查看和切换。"
+                                "{} 系统代理已恢复为开启前的设置（{restored} 个网络服务）；内核仍在运行，代理组与节点仍可查看和切换。",
+                                system_proxy_platform_label()
                             ),
                         );
                     } else {

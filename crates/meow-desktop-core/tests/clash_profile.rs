@@ -170,6 +170,8 @@ rules:
     );
 
     let pid = running.core.pid.expect("kernel pid");
+    #[cfg(not(unix))]
+    let _ = pid;
     handle.send(Command::StopCore);
     let stopped = wait_for(&mut rx, 12, |snapshot| {
         snapshot.core.phase == CorePhase::Stopped
@@ -185,6 +187,7 @@ rules:
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 unsafe fn libc_kill(pid: i32, signal: i32) -> i32 {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;

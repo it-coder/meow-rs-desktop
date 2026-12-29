@@ -1,0 +1,143 @@
+# 跨平台支持需求（`feat/cross-platform`）
+
+> 基线：`main @ 2dd0b04`（tag `v0.1.0`）
+> 需求分支：`feat/cross-platform`
+> 范围：macOS / Windows / Linux 的源码、核心能力与打包脚本跨平台化；不包含新的网络协议、TUN/helper、托盘或自启。
+
+## 1. 平台能力矩阵
+
+| 能力 | macOS | Windows | Linux |
+|---|---|---|---|
+| GPUI Kit 桌面 UI | 已验证（arm64） | GPUI/GPUI Kit 上游支持；本机未实机验收 | GPUI/GPUI Kit 上游支持；本机未实机验收 |
+| 常驻 `meow` 内核、档案/节点/规则/连接/日志 | 已验证 | 同一 Rust Core；核心 crate 已通过 Windows 目标交叉检查 | 同一 Rust Core；核心 crate 已通过 Linux 目标交叉检查 |
+| 随包 sidecar 解析 | 同目录 `meow` | 同目录 `meow.exe` | 同目录 `meow` |
+| 内置 geodata 种子 | `Contents/Resources/geodata` 或同目录 `geodata` | 同目录 `geodata` | 同目录 `geodata` |
+| 系统代理后端 | `networksetup`（HTTP/HTTPS/SOCKS + bypass，多网络服务，真实写入/恢复已在未启用服务验证） | WinINET 注册表（`ProxyEnable`/`ProxyServer`/`ProxyOverride`，单用户） | GNOME `gsettings`（`org.gnome.system.proxy` + 子 schema，原始键值快照） |
+| 系统代理快照/恢复/手动修改保护/崩溃恢复 | 已验证 | 核心控制器共用；WinINET 解析/构建有跨平台单元测试，真实注册表 I/O 未在 Windows 运行 | 核心控制器共用；GSettings 解析/构建有跨平台单元测试，真实 `gsettings` 未在 Linux 运行 |
+| 退出信号 | SIGINT/SIGTERM | 控制台 Ctrl+C/Ctrl+Break（`tokio::signal::ctrl_c`）+ 窗口关闭 | SIGINT/SIGTERM |
+| 窗口关闭 → 恢复系统代理并停止内核 | 已验证 | 共用 GPUI 关闭钩子 | 共用 GPUI 关闭钩子 |
+| 文件选择导入 YAML | GPUI `prompt_for_paths` | 同一 GPUI API | 同一 GPUI API |
+| 开发启动脚本 | `scripts/dev.sh` | `scripts/dev.ps1` 或 Git Bash `scripts/dev.sh` | `scripts/dev.sh` |
+| 发布构建/打包 | `scripts/build-release.sh` → `.app` | `scripts/build-release.ps1` → `.zip` | `scripts/build-release.sh` → `.tar.gz` |
+
+## 2. 核心设计
+
+### 2.1 统一的 `SystemProxyBackend`
+
+`meow-desktop-core/src/system_proxy.rs` 中已有的 `SystemProxyController`（快照、持久化、应用失败回滚、关闭时校验是否被手动修改、退出/启动恢复）保持平台无关；各平台只实现：
+
+```rust
+pub trait SystemProxyBackend: Send + Sync {
+    fn list_services(&self) -> Result<Vec<String>, String>;
+    fn read_service(&self, service: &str) -> Result<ServiceProxySnapshot, String>;
+    fn write_service(&self, service: &str, desired: &ServiceProxyDesired) -> Result<(), String>;
+    fn restore_service(&self, snapshot: &ServiceProxySnapshot) -> Result<(), String>;
+}
+```
+
+`ServiceProxySnapshot` 增加可选的 `raw_backend_state`（serde default，向后兼容旧快照），用于保存无法由统一 HTTP/HTTPS/SOCKS 字段表达的原始平台状态：
+
+- **macOS**：仍使用按网络服务的原始字段与 `bypass` 列表恢复；`raw_backend_state = None`。
+- **Windows**：保存 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 的原始存在性与字符串（含未知协议条目），恢复时逐值写回/删除；`AutoConfigURL`、`AutoDetect` 不被修改，仅用于提示 PAC/自动发现启用。
+- **Linux GNOME**：保存 `gsettings list-recursively` 读到的所有键与原始 GVariant 文本；恢复时先恢复子 schema，再恢复 `mode`，不会残留 `manual`。
+
+### 2.2 Windows WinINET 后端（`cfg(target_os = "windows")`）
+
+- 依赖：`winreg = "0.56"`（仅 Windows 目标）。
+- 读取：`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`。
+- `ProxyServer` 解析（平台无关解析器、处处单测）：
+  - 分协议：`http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891`
+  - 共享端点：`127.0.0.1:7890`（应用到 HTTP/HTTPS/SOCKS）
+  - 支持 IPv6 `[::1]:port` 形式与 `socks4/socks5` 别名。
+- 写入：按配置生成上述分协议 `ProxyServer`，`ProxyEnable=1`；`ProxyOverride` 为合并后的 bypass（`;` 分隔）；随后调用 `InternetSetOptionW(INTERNET_OPTION_SETTINGS_CHANGED / INTERNET_OPTION_REFRESH)` 通知 WinINET 立即读取注册表。
+- 服务模型：WinINET 是当前用户全局设置，`list_services` 返回一个伪服务 `Windows (WinINET)`，因此控制器对它是一对一快照/恢复。
+- 若 `ProxyEnable` 原本不存在，恢复会删除该值；原始 `ProxyServer` 中的未知协议条目（例如 `ftp=`）不会丢失，因为恢复使用原始字符串。
+
+### 2.3 Linux GNOME 后端（`cfg(target_os = "linux")`）
+
+- 依赖：系统 `gsettings`（GLib）与 GNOME 的 `org.gnome.system.proxy` schema；不引入额外 Rust 依赖。
+- 读取：对 `org.gnome.system.proxy`、`.http`、`.https`、`.socks` 调用 `gsettings list-recursively`，保存所有 `(schema, key, value)` 原始文本。
+- 写入：
+  - `org.gnome.system.proxy mode 'manual'`
+  - `ignore-hosts` 设为合并后的 bypass
+  - `use-same-proxy false`（若该 key 存在）
+  - `org.gnome.system.proxy.{http,https,socks}` 的 `host=127.0.0.1`、`port=<映射端口>`；不存在对应端口时清空 host、port=0，并将存在 `enabled` key 的协议设为 false；
+  - 仅设置 schema 中实际存在的 key，兼容不同 GNOME 版本的 schema 差异。
+- 恢复：按原始快照逐项写回，`mode` 最后恢复。
+- 服务模型：GNOME 桌面会话全局设置，服务名 `GNOME Desktop`。
+- **仅支持 GNOME**：KDE/XFCE 等其他桌面、无 `gsettings` 或缺少 GNOME schema 时返回明确错误（“当前 Linux 会话没有 GNOME 系统代理 schema…”），不会误写或假装开启；本地端口仍可用于手动代理。后续可各自扩展后端。
+
+### 2.4 默认后端分发
+
+```rust
+#[cfg(target_os = "macos")]   -> MacOsSystemProxyBackend
+#[cfg(target_os = "windows")] -> WindowsSystemProxyBackend
+#[cfg(target_os = "linux")]   -> LinuxGnomeSystemProxyBackend
+其他桌面/移动目标              -> UnsupportedSystemProxyBackend（明确报错）
+```
+
+`system_proxy_platform_label()` 用于运行时通知/概览文案（macOS / Windows / GNOME），UI 文案不再写死 “macOS 系统代理”。
+
+### 2.5 其他跨平台适配
+
+- `main.rs` 信号监听：Unix 保持 SIGINT/SIGTERM；Windows 使用 `tokio::signal::ctrl_c()`（控制台 Ctrl+C/Ctrl+Break）；窗口关闭仍由 GPUI 关闭观察器触发退出与恢复。
+- Windows release 构建增加 `#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]`，避免发布版弹出控制台窗口；debug 构建保留终端日志。
+- `resolve_core_binary` / `resolve_geodata_dir` 均按可执行文件同目录解析：Windows 为 `meow.exe`，Linux 为 `meow`；geodata 在可执行文件旁 `geodata/` 或 macOS Bundle `../Resources/geodata`、开发时 `assets/geodata`。
+- 字体：等宽字体在 macOS/Linux/Windows 分别选用 Menlo / DejaVu Sans Mono / Consolas，其余字体由 GPUI 平台默认系统字体解析。
+- 数据目录/单实例锁/原子写/权限逻辑沿用跨平台 `std` + `directories`；Unix 额外设置 0600/0700，Windows 走 ACL 继承。
+
+### 2.6 脚本与打包
+
+| 脚本 | 平台 | 用途 |
+|---|---|---|
+| `scripts/dev.sh` | macOS / Linux / Git Bash | 构建 debug sidecar 并启动桌面端 |
+| `scripts/dev.ps1` | Windows PowerShell | 同上 |
+| `scripts/build-release.sh` | macOS / Linux / Git Bash | 构建 release sidecar + 桌面端，复制 geodata/licenses/通知/图标；按 `uname` 调对应打包脚本 |
+| `scripts/package-macos.sh` | macOS | 生成 `dist/Meow Desktop.app` 并 ad-hoc 签名 |
+| `scripts/package-linux.sh` | Linux | 生成 `dist/meow-desktop-<version>-linux-<arch>.tar.gz`，内含 `.desktop` 启动项（`io.meow.desktop.desktop`）、PNG 图标、二进制、geodata 与许可 |
+| `scripts/build-release.ps1` + `scripts/package-windows.ps1` | Windows PowerShell | 构建并生成 `dist/meow-desktop-<version>-windows-x64.zip`（exe、geodata、licenses、通知、PNG 图标） |
+| `scripts/fetch-geodata.sh` | 开发机（bash） | 刷新 geodata 资源 |
+
+Linux 启动项 `Exec=meow-desktop` 要求 `meow-desktop` 在 `PATH` 中或从解包目录直接运行（`./meow-desktop`）；`StartupWMClass=io.meow.desktop` 与窗口 `app_id` 一致。Windows/Linux 打包脚本均未在本机（macOS）实际执行过目标平台构建，属于交付到对应 CI/开发机后的验收项。
+
+## 3. 验证记录
+
+### 3.1 已执行并通过
+
+- **macOS 本机单元/集成测试**：`cargo test --workspace`（macOS arm64，Rust 1.100.1）—— **35 个通过、1 个 ignored**（ignored 为 macOS 真实 `networksetup` 未启用服务手工往返测试，之前已单独执行通过）；新增 Windows `ProxyServer` 解析、WinINET 快照构建、GNOME GSettings/GVariant 解析与快照构建 4 个跨平台单测，在所有宿主上编译并运行。`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **核心 crate Windows 交叉检查**：
+
+```bash
+cargo check -p meow-desktop-core --target x86_64-pc-windows-gnu --all-targets
+```
+
+通过（零 warning）。验证了 `WindowsSystemProxyBackend`、`winreg` 读写代码、`tokio::signal` 相关 Core 路径及所有 Core 集成测试源码的类型正确性。
+
+- **核心 crate Linux 交叉检查**：
+
+```bash
+cargo check -p meow-desktop-core --target x86_64-unknown-linux-gnu --all-targets
+```
+
+通过（零 warning）。验证了 `LinuxGnomeSystemProxyBackend` 与 Linux 条件编译路径。
+
+- **macOS 回归**：已有系统代理/常驻内核/UI 测试继续通过；macOS 后端真实读写恢复仅在未启用的 Thunderbolt Bridge 上执行且已恢复（见 `always-on-validation.md`）。
+- **脚本语法**：`bash -n` 校验 `scripts/build-release.sh`、`scripts/package-linux.sh`、`scripts/package-macos.sh`、`scripts/dev.sh`、`scripts/fetch-geodata.sh`。
+
+### 3.2 未在本次环境验证 / 已知限制
+
+- **Windows GUI 交叉检查未能完成**：`cargo check -p meow-desktop --target x86_64-pc-windows-gnu` 在 `gpui 0.3.0` 的 build script 处因本机缺少 `x86_64-w64-mingw32-windres`（GPUI 的 Windows manifest 资源编译工具）失败；这是宿主要求，不是本项目代码错误。需在 Windows 开发机（MSVC 或带 windres 的 MinGW）上完整构建并运行。
+- **Linux GUI 交叉检查未执行**：GPUI 的 Linux 后端需要 `x11`/`wayland`、`xkbcommon` 等系统开发库与目标链接器；本机仅为 macOS，没有 Linux 交叉 sysroot。需在 Linux 开发机/CI 上完整构建与运行。
+- **Windows 系统代理真实写入**：注册表 I/O 与 `InternetSetOptionW` 刷新需在 Windows 上实测（包括恢复、管理员/受限账户、已有 PAC 设置、UAC 上下文）；当前只验证了平台无关解析与构建和交叉类型检查。
+- **Linux GNOME 系统代理真实写入**：`gsettings` 读取/写入/恢复需在 GNOME 会话实机测试；不同 GNOME 版本的 `org.gnome.system.proxy.*` key 集合可能不同，后端已按 schema 实际存在 key 适配，但仍需实机验收。KDE/XFCE 暂不支持自动系统代理。
+- **Windows/Linux 打包脚本**未在目标系统执行；Windows 包未做代码签名，Linux 包未做 AppImage/deb/rpm/Flatpak。
+- 保留原有平台限制：无 TUN、托盘、开机自启、后台常驻；不遵守系统代理的应用（终端等）不会自动被接管；**关闭代理后本地端口仍监听**（方案 A 语义）。
+- Windows/Linux 的 UI 文案、图标（Windows exe 资源图标未嵌入）、文件选择器体验需实机确认。
+
+## 4. 后续建议
+
+1. 在 Windows 与 Linux GNOME CI/开发机执行 `cargo test --workspace`、`scripts/build-release.*` 与真实系统代理开关验收；Windows 增加 MSVC 资源构建与 exe 图标资源。
+2. 增加 Windows/Linux 的 GPUI 无头 UI 集成测试与安装包安装/卸载测试。
+3. 按需增加 KDE（`kwriteconfig`/`kioslaverc`）等其他桌面系统代理后端。
+4. TUN 模式各自需要平台特权 helper：Windows Wintun/WinTun、Linux `/dev/net/tun`+策略路由、macOS NetworkExtension/utun；另行立项与安全评审。
+5. 为三个平台加入代码签名/公证/包管理器分发与自动更新通道。

@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod format;
 mod import;
@@ -71,7 +73,7 @@ fn main() {
         });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn install_signal_watcher(shutdown: meow_desktop_core::ShutdownToken) {
     let spawned = std::thread::Builder::new()
         .name("meow-desktop-signals".to_string())
@@ -83,16 +85,27 @@ fn install_signal_watcher(shutdown: meow_desktop_core::ShutdownToken) {
                 return;
             };
             runtime.block_on(async move {
-                use tokio::signal::unix::{SignalKind, signal};
-                let Ok(mut terminate) = signal(SignalKind::terminate()) else {
-                    return;
-                };
-                let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
-                    return;
-                };
-                tokio::select! {
-                    _ = terminate.recv() => {}
-                    _ = interrupt.recv() => {}
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+                        return;
+                    };
+                    let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = terminate.recv() => {}
+                        _ = interrupt.recv() => {}
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    // Console Ctrl+C / Ctrl+Break. Closing the window is
+                    // handled by GPUI's window-close observer instead.
+                    if tokio::signal::ctrl_c().await.is_err() {
+                        return;
+                    }
                 }
                 shutdown.shutdown_blocking(std::time::Duration::from_secs(8));
                 std::process::exit(0);
@@ -103,5 +116,5 @@ fn install_signal_watcher(shutdown: meow_desktop_core::ShutdownToken) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn install_signal_watcher(_shutdown: meow_desktop_core::ShutdownToken) {}

@@ -45,6 +45,11 @@ pub struct ServiceProxySnapshot {
     pub bypass: Vec<String>,
     pub auto_proxy_enabled: bool,
     pub auto_discovery_enabled: bool,
+    /// Backend-specific verbatim snapshot used to restore platform state that
+    /// does not fit the common HTTP/HTTPS/SOCKS fields (for example Windows'
+    /// raw `ProxyServer` value or GNOME's raw GSettings values).
+    #[serde(default)]
+    pub raw_backend_state: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -364,9 +369,37 @@ pub fn default_system_proxy_backend() -> Arc<dyn SystemProxyBackend> {
     {
         Arc::new(MacOsSystemProxyBackend)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(WindowsSystemProxyBackend)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(LinuxGnomeSystemProxyBackend)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Arc::new(UnsupportedSystemProxyBackend)
+    }
+}
+
+/// Human-readable name of the active system-proxy backend platform.
+pub fn system_proxy_platform_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "GNOME"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        "当前平台"
     }
 }
 
@@ -394,6 +427,7 @@ fn simulated_service(name: &str) -> ServiceProxySnapshot {
         ],
         auto_proxy_enabled: false,
         auto_discovery_enabled: false,
+        raw_backend_state: None,
     }
 }
 
@@ -483,25 +517,25 @@ fn apply_desired(entry: &mut ServiceProxySnapshot, desired: &ServiceProxyDesired
     entry.bypass = desired.bypass.clone();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub struct UnsupportedSystemProxyBackend;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl SystemProxyBackend for UnsupportedSystemProxyBackend {
     fn list_services(&self) -> Result<Vec<String>, String> {
-        Err("系统代理控制目前仅实现了 macOS 版本。".to_string())
+        Err("当前平台尚未实现系统代理控制。".to_string())
     }
 
     fn read_service(&self, _service: &str) -> Result<ServiceProxySnapshot, String> {
-        Err("系统代理控制目前仅实现了 macOS 版本。".to_string())
+        Err("当前平台尚未实现系统代理控制。".to_string())
     }
 
     fn write_service(&self, _service: &str, _desired: &ServiceProxyDesired) -> Result<(), String> {
-        Err("系统代理控制目前仅实现了 macOS 版本。".to_string())
+        Err("当前平台尚未实现系统代理控制。".to_string())
     }
 
     fn restore_service(&self, _snapshot: &ServiceProxySnapshot) -> Result<(), String> {
-        Err("系统代理控制目前仅实现了 macOS 版本。".to_string())
+        Err("当前平台尚未实现系统代理控制。".to_string())
     }
 }
 
@@ -572,6 +606,7 @@ impl SystemProxyBackend for MacOsSystemProxyBackend {
             bypass,
             auto_proxy_enabled,
             auto_discovery_enabled,
+            raw_backend_state: None,
         })
     }
 
@@ -889,6 +924,655 @@ fn run_batch_privileged(commands: &[Vec<String>]) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Windows WinINET implementation (HKCU Internet Settings registry values).
+// Parsing helpers are platform-independent so they are unit-tested on every
+// build host; only the registry I/O is gated to Windows.
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "windows", test))]
+pub const WINDOWS_PROXY_SERVICE: &str = "Windows (WinINET)";
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WinInetProxyState {
+    pub proxy_enable: Option<u32>,
+    pub proxy_server: Option<String>,
+    pub proxy_override: Option<String>,
+    pub autoconfig_url: Option<String>,
+    pub auto_detect: Option<u32>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedWinProxy {
+    pub http: Option<(String, u16)>,
+    pub https: Option<(String, u16)>,
+    pub socks: Option<(String, u16)>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_host_port(raw: &str) -> Option<(String, u16)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        (format!("[{host}]"), port)
+    } else {
+        let (host, port) = raw.rsplit_once(':')?;
+        (host.to_string(), port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = port.trim().parse::<u16>().ok()?;
+    Some((host, port))
+}
+
+/// Parse WinINET's `ProxyServer` value. Supported spellings:
+/// - per protocol: `http=host:port;https=host:port;socks=host:port`
+/// - one shared endpoint: `host:port` (applies to HTTP, HTTPS and SOCKS)
+#[cfg(any(target_os = "windows", test))]
+pub fn parse_windows_proxy_server(raw: &str) -> ParsedWinProxy {
+    let mut parsed = ParsedWinProxy::default();
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return parsed;
+    }
+    if raw.contains('=') {
+        for part in raw.split(';') {
+            let Some((protocol, endpoint)) = part.split_once('=') else {
+                continue;
+            };
+            let Some(host_port) = parse_host_port(endpoint) else {
+                continue;
+            };
+            match protocol.trim().to_ascii_lowercase().as_str() {
+                "http" => parsed.http = Some(host_port),
+                "https" => parsed.https = Some(host_port),
+                "socks" | "socks4" | "socks5" => parsed.socks = Some(host_port),
+                _ => {}
+            }
+        }
+    } else if let Some(host_port) = parse_host_port(raw) {
+        parsed.http = Some(host_port.clone());
+        parsed.https = Some(host_port.clone());
+        parsed.socks = Some(host_port);
+    }
+    parsed
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn split_windows_bypass(raw: &str) -> Vec<String> {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_setting_from_parsed(enabled: bool, endpoint: &Option<(String, u16)>) -> ProxySetting {
+    match endpoint {
+        Some((server, port)) => ProxySetting {
+            enabled,
+            server: server.clone(),
+            port: *port,
+            authenticated: false,
+        },
+        None => ProxySetting::default(),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_service_from_state(state: &WinInetProxyState) -> Result<ServiceProxySnapshot, String> {
+    let enabled = state.proxy_enable.unwrap_or(0) != 0;
+    let parsed = parse_windows_proxy_server(state.proxy_server.as_deref().unwrap_or_default());
+    let raw_backend_state = serde_json::to_string(state)
+        .map_err(|error| format!("无法序列化 WinINET 状态：{error}"))?;
+    Ok(ServiceProxySnapshot {
+        service: WINDOWS_PROXY_SERVICE.to_string(),
+        http: windows_setting_from_parsed(enabled, &parsed.http),
+        https: windows_setting_from_parsed(enabled, &parsed.https),
+        socks: windows_setting_from_parsed(enabled, &parsed.socks),
+        bypass: split_windows_bypass(state.proxy_override.as_deref().unwrap_or_default()),
+        auto_proxy_enabled: state
+            .autoconfig_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty()),
+        auto_discovery_enabled: state.auto_detect.unwrap_or(0) != 0,
+        raw_backend_state: Some(raw_backend_state),
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_proxy_server_from_desired(desired: &ServiceProxyDesired) -> String {
+    let mut parts = Vec::new();
+    if let Some(port) = desired.http {
+        parts.push(format!("http={SYSTEM_PROXY_HOST}:{port}"));
+        parts.push(format!("https={SYSTEM_PROXY_HOST}:{port}"));
+    } else if let Some(port) = desired.https {
+        parts.push(format!("https={SYSTEM_PROXY_HOST}:{port}"));
+    }
+    if let Some(port) = desired.socks {
+        parts.push(format!("socks={SYSTEM_PROXY_HOST}:{port}"));
+    }
+    parts.join(";")
+}
+
+#[cfg(target_os = "windows")]
+const WINDOWS_INTERNET_SETTINGS: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+#[cfg(target_os = "windows")]
+pub struct WindowsSystemProxyBackend;
+
+#[cfg(target_os = "windows")]
+impl WindowsSystemProxyBackend {
+    fn read_state() -> Result<WinInetProxyState, String> {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(WINDOWS_INTERNET_SETTINGS)
+            .map_err(|error| format!("无法读取 Windows Internet Settings：{error}"))?;
+        Ok(WinInetProxyState {
+            proxy_enable: key.get_value("ProxyEnable").ok(),
+            proxy_server: key.get_value("ProxyServer").ok(),
+            proxy_override: key.get_value("ProxyOverride").ok(),
+            autoconfig_url: key.get_value("AutoConfigURL").ok(),
+            auto_detect: key.get_value("AutoDetect").ok(),
+        })
+    }
+
+    fn write_registry_values(
+        key: &winreg::RegKey,
+        proxy_enable: Option<u32>,
+        proxy_server: &Option<String>,
+        proxy_override: &Option<String>,
+    ) -> Result<(), String> {
+        match proxy_enable {
+            Some(value) => key
+                .set_value("ProxyEnable", &value)
+                .map_err(|error| format!("写入 ProxyEnable 失败：{error}"))?,
+            None => {
+                if let Err(error) = key.delete_value("ProxyEnable")
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!("删除 ProxyEnable 失败：{error}"));
+                }
+            }
+        }
+        for (name, value) in [
+            ("ProxyServer", proxy_server),
+            ("ProxyOverride", proxy_override),
+        ] {
+            match value {
+                Some(text) => key
+                    .set_value(name, text)
+                    .map_err(|error| format!("写入 {name} 失败：{error}"))?,
+                None => {
+                    if let Err(error) = key.delete_value(name)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(format!("删除 {name} 失败：{error}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl SystemProxyBackend for WindowsSystemProxyBackend {
+    fn list_services(&self) -> Result<Vec<String>, String> {
+        Ok(vec![WINDOWS_PROXY_SERVICE.to_string()])
+    }
+
+    fn read_service(&self, service: &str) -> Result<ServiceProxySnapshot, String> {
+        if service != WINDOWS_PROXY_SERVICE {
+            return Err(format!("未知的 Windows 代理服务：{service}"));
+        }
+        windows_service_from_state(&Self::read_state()?)
+    }
+
+    fn write_service(&self, service: &str, desired: &ServiceProxyDesired) -> Result<(), String> {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+
+        if service != WINDOWS_PROXY_SERVICE {
+            return Err(format!("未知的 Windows 代理服务：{service}"));
+        }
+        let proxy_server = windows_proxy_server_from_desired(desired);
+        let enabled = u32::from(!proxy_server.is_empty());
+        let override_value = if desired.bypass.is_empty() {
+            None
+        } else {
+            Some(desired.bypass.join(";"))
+        };
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(WINDOWS_INTERNET_SETTINGS, KEY_READ | KEY_WRITE)
+            .map_err(|error| format!("无法打开 Windows Internet Settings：{error}"))?;
+        Self::write_registry_values(&key, Some(enabled), &Some(proxy_server), &override_value)?;
+        notify_wininet_changed();
+        Ok(())
+    }
+
+    fn restore_service(&self, snapshot: &ServiceProxySnapshot) -> Result<(), String> {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(WINDOWS_INTERNET_SETTINGS, KEY_READ | KEY_WRITE)
+            .map_err(|error| format!("无法打开 Windows Internet Settings：{error}"))?;
+        if let Some(raw) = snapshot.raw_backend_state.as_deref() {
+            let state: WinInetProxyState = serde_json::from_str(raw)
+                .map_err(|error| format!("Windows 系统代理快照损坏：{error}"))?;
+            Self::write_registry_values(
+                &key,
+                state.proxy_enable,
+                &state.proxy_server,
+                &state.proxy_override,
+            )?;
+        } else {
+            // Legacy snapshot without raw state: reconstruct from common fields.
+            let has_proxy =
+                snapshot.http.enabled || snapshot.https.enabled || snapshot.socks.enabled;
+            let desired = ServiceProxyDesired {
+                http: snapshot.http.enabled.then_some(snapshot.http.port),
+                https: snapshot.https.enabled.then_some(snapshot.https.port),
+                socks: snapshot.socks.enabled.then_some(snapshot.socks.port),
+                bypass: snapshot.bypass.clone(),
+            };
+            let proxy_server = windows_proxy_server_from_desired(&desired);
+            let override_value = (!snapshot.bypass.is_empty()).then(|| snapshot.bypass.join(";"));
+            Self::write_registry_values(
+                &key,
+                Some(u32::from(has_proxy && !proxy_server.is_empty())),
+                &Some(proxy_server),
+                &override_value,
+            )?;
+        }
+        notify_wininet_changed();
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn notify_wininet_changed() {
+    #[link(name = "wininet")]
+    unsafe extern "system" {
+        fn InternetSetOptionW(
+            h_internet: *mut core::ffi::c_void,
+            dw_option: u32,
+            lp_buffer: *mut core::ffi::c_void,
+            dw_buffer_length: u32,
+        ) -> i32;
+    }
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    // SAFETY: InternetSetOptionW with a null handle and zero-length buffer is
+    // the documented way to broadcast a WinINET settings change.
+    unsafe {
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null_mut(),
+            0,
+        );
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux GNOME GSettings implementation. Other Linux desktops (KDE, XFCE,
+// headless sessions) do not share one proxy store, so the backend reports a
+// clear unsupported error instead of guessing. The GVariant parsers and
+// snapshot builder are platform-independent and unit-tested on every host.
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "linux", test))]
+pub const GNOME_PROXY_SERVICE: &str = "GNOME Desktop";
+#[cfg(any(target_os = "linux", test))]
+const GNOME_PROXY_SCHEMA: &str = "org.gnome.system.proxy";
+#[cfg(any(target_os = "linux", test))]
+const GNOME_HTTP_SCHEMA: &str = "org.gnome.system.proxy.http";
+#[cfg(any(target_os = "linux", test))]
+const GNOME_HTTPS_SCHEMA: &str = "org.gnome.system.proxy.https";
+#[cfg(any(target_os = "linux", test))]
+const GNOME_SOCKS_SCHEMA: &str = "org.gnome.system.proxy.socks";
+#[cfg(target_os = "linux")]
+const GNOME_PROXY_SCHEMAS: [&str; 4] = [
+    GNOME_PROXY_SCHEMA,
+    GNOME_HTTP_SCHEMA,
+    GNOME_HTTPS_SCHEMA,
+    GNOME_SOCKS_SCHEMA,
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", test))]
+struct GnomeEntry {
+    schema: String,
+    key: String,
+    value: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", test))]
+struct GnomeProxyState {
+    entries: Vec<GnomeEntry>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_gsettings_recursive(text: &str) -> Vec<GnomeEntry> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, |ch: char| ch.is_ascii_whitespace());
+        let Some(schema) = parts.next() else {
+            continue;
+        };
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let value = parts.next().unwrap_or_default().trim_start();
+        // `list-recursively` prints `<schema> <key> <value>`; skip malformed
+        // fragments instead of guessing.
+        if schema.is_empty() || key.is_empty() {
+            continue;
+        }
+        entries.push(GnomeEntry {
+            schema: schema.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+    entries
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gnome_get<'a>(entries: &'a [GnomeEntry], schema: &str, key: &str) -> Option<&'a str> {
+    entries
+        .iter()
+        .find(|entry| entry.schema == schema && entry.key == key)
+        .map(|entry| entry.value.as_str())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gvariant_unescape_inner(text: &str) -> String {
+    let mut result = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => result.push('\n'),
+                Some('t') => result.push('\t'),
+                Some(other) => result.push(other),
+                None => break,
+            }
+        } else {
+            result.push(ch);
+        }
+    }
+    result
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gvariant_unquote(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        gvariant_unescape_inner(&trimmed[1..trimmed.len() - 1])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gvariant_bool(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("true")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gvariant_u16(raw: &str) -> u16 {
+    raw.trim().parse::<u16>().unwrap_or(0)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gvariant_string_array(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut items = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\'' {
+            continue;
+        }
+        let mut item = String::new();
+        while let Some(next) = chars.next() {
+            if next == '\\' {
+                if let Some(escaped) = chars.next() {
+                    item.push(escaped);
+                }
+            } else if next == '\'' {
+                break;
+            } else {
+                item.push(next);
+            }
+        }
+        items.push(item);
+    }
+    items
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gvariant_array_literal(items: &[String]) -> String {
+    let inner = items
+        .iter()
+        .map(|item| format!("'{}'", item.replace('\\', "\\\\").replace('\'', "\\'")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{inner}]")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gnome_service_from_entries(entries: &[GnomeEntry]) -> Result<ServiceProxySnapshot, String> {
+    let mode = gnome_get(entries, GNOME_PROXY_SCHEMA, "mode")
+        .map(gvariant_unquote)
+        .unwrap_or_else(|| "none".to_string());
+    let manual = mode == "manual";
+    let setting = |schema: &str| -> ProxySetting {
+        let host = gnome_get(entries, schema, "host")
+            .map(gvariant_unquote)
+            .unwrap_or_default();
+        let port = gnome_get(entries, schema, "port")
+            .map(gvariant_u16)
+            .unwrap_or(0);
+        let key_enabled = gnome_get(entries, schema, "enabled").map(gvariant_bool);
+        let authenticated = gnome_get(entries, schema, "use-authentication")
+            .map(gvariant_bool)
+            .unwrap_or(false);
+        ProxySetting {
+            enabled: manual && (!host.is_empty() || port != 0) && key_enabled.unwrap_or(true),
+            server: host,
+            port,
+            authenticated,
+        }
+    };
+    let raw_backend_state = serde_json::to_string(&GnomeProxyState {
+        entries: entries.to_vec(),
+    })
+    .map_err(|error| format!("无法序列化 GNOME 代理状态：{error}"))?;
+    Ok(ServiceProxySnapshot {
+        service: GNOME_PROXY_SERVICE.to_string(),
+        http: setting(GNOME_HTTP_SCHEMA),
+        https: setting(GNOME_HTTPS_SCHEMA),
+        socks: setting(GNOME_SOCKS_SCHEMA),
+        bypass: gnome_get(entries, GNOME_PROXY_SCHEMA, "ignore-hosts")
+            .map(gvariant_string_array)
+            .unwrap_or_default(),
+        auto_proxy_enabled: mode == "auto",
+        auto_discovery_enabled: false,
+        raw_backend_state: Some(raw_backend_state),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn run_gsettings(args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("gsettings")
+        .args(args)
+        .output()
+        .map_err(|error| format!("无法执行 gsettings：{error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let message = if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(format!(
+            "gsettings {} 失败：{}",
+            args.join(" "),
+            if message.is_empty() {
+                "未知错误".to_string()
+            } else {
+                message
+            }
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn read_gnome_entries() -> Result<Vec<GnomeEntry>, String> {
+    let mut entries = Vec::new();
+    for schema in GNOME_PROXY_SCHEMAS {
+        match run_gsettings(&["list-recursively", schema]) {
+            Ok(text) => entries.extend(parse_gsettings_recursive(&text)),
+            Err(error) if schema == GNOME_PROXY_SCHEMA => return Err(error),
+            // Optional child schemas may be absent on minimal installs; the
+            // write path only sets keys that exist in the discovered state.
+            Err(_) => {}
+        }
+    }
+    if entries.is_empty() {
+        return Err("无法读取 GNOME 系统代理设置。".to_string());
+    }
+    Ok(entries)
+}
+
+#[cfg(target_os = "linux")]
+pub struct LinuxGnomeSystemProxyBackend;
+
+#[cfg(target_os = "linux")]
+impl LinuxGnomeSystemProxyBackend {
+    fn set_existing(
+        entries: &[GnomeEntry],
+        schema: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        if gnome_get(entries, schema, key).is_some() {
+            run_gsettings(&["set", schema, key, value])?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SystemProxyBackend for LinuxGnomeSystemProxyBackend {
+    fn list_services(&self) -> Result<Vec<String>, String> {
+        let schemas = run_gsettings(&["list-schemas"]).map_err(|error| {
+            format!(
+                "未找到可用的 GNOME GSettings（当前 Linux 桌面不支持自动系统代理控制）：{error}"
+            )
+        })?;
+        if !schemas
+            .lines()
+            .any(|line| line.trim() == GNOME_PROXY_SCHEMA)
+        {
+            return Err(
+                "当前 Linux 会话没有 GNOME 系统代理 schema（仅支持 GNOME 桌面；KDE/XFCE/Wayland 合成器等请暂用本地端口手动代理）。"
+                    .to_string(),
+            );
+        }
+        Ok(vec![GNOME_PROXY_SERVICE.to_string()])
+    }
+
+    fn read_service(&self, service: &str) -> Result<ServiceProxySnapshot, String> {
+        if service != GNOME_PROXY_SERVICE {
+            return Err(format!("未知的 Linux 系统代理服务：{service}"));
+        }
+        gnome_service_from_entries(&read_gnome_entries()?)
+    }
+
+    fn write_service(&self, service: &str, desired: &ServiceProxyDesired) -> Result<(), String> {
+        if service != GNOME_PROXY_SERVICE {
+            return Err(format!("未知的 Linux 系统代理服务：{service}"));
+        }
+        let entries = read_gnome_entries()?;
+        let ignore_hosts = gvariant_array_literal(&desired.bypass);
+        Self::set_existing(&entries, GNOME_PROXY_SCHEMA, "mode", "'manual'")?;
+        Self::set_existing(&entries, GNOME_PROXY_SCHEMA, "ignore-hosts", &ignore_hosts)?;
+        Self::set_existing(&entries, GNOME_PROXY_SCHEMA, "use-same-proxy", "false")?;
+        for (schema, port) in [
+            (GNOME_HTTP_SCHEMA, desired.http),
+            (GNOME_HTTPS_SCHEMA, desired.https),
+            (GNOME_SOCKS_SCHEMA, desired.socks),
+        ] {
+            let host_literal = match port {
+                Some(_) => format!("'{SYSTEM_PROXY_HOST}'"),
+                None => "''".to_string(),
+            };
+            let port_literal = port.unwrap_or(0).to_string();
+            let enabled_literal = if port.is_some() { "true" } else { "false" };
+            Self::set_existing(&entries, schema, "host", &host_literal)?;
+            Self::set_existing(&entries, schema, "port", &port_literal)?;
+            Self::set_existing(&entries, schema, "enabled", enabled_literal)?;
+        }
+        Ok(())
+    }
+
+    fn restore_service(&self, snapshot: &ServiceProxySnapshot) -> Result<(), String> {
+        let raw = snapshot.raw_backend_state.as_deref().ok_or_else(|| {
+            "GNOME 系统代理快照缺少原始 GSettings 状态，无法精确恢复。".to_string()
+        })?;
+        let state: GnomeProxyState = serde_json::from_str(raw)
+            .map_err(|error| format!("GNOME 系统代理快照损坏：{error}"))?;
+        // Restore the mode last so GSettings is not left in "manual" mode if
+        // an earlier command fails.
+        for entry in state
+            .entries
+            .iter()
+            .filter(|entry| !(entry.schema == GNOME_PROXY_SCHEMA && entry.key == "mode"))
+        {
+            run_gsettings(&["set", &entry.schema, &entry.key, &entry.value])?;
+        }
+        for entry in state
+            .entries
+            .iter()
+            .filter(|entry| entry.schema == GNOME_PROXY_SCHEMA && entry.key == "mode")
+        {
+            run_gsettings(&["set", &entry.schema, &entry.key, &entry.value])?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,5 +1809,125 @@ mod tests {
         assert_eq!(restored.https, before.https);
         assert_eq!(restored.socks, before.socks);
         assert_eq!(restored.bypass, before.bypass);
+    }
+
+    #[test]
+    fn parses_windows_proxy_server_spellings() {
+        let per_protocol = parse_windows_proxy_server(
+            "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891",
+        );
+        assert_eq!(per_protocol.http, Some(("127.0.0.1".to_string(), 7890)));
+        assert_eq!(per_protocol.https, Some(("127.0.0.1".to_string(), 7890)));
+        assert_eq!(per_protocol.socks, Some(("127.0.0.1".to_string(), 7891)));
+        let shared = parse_windows_proxy_server("127.0.0.1:18080");
+        assert_eq!(shared.http, Some(("127.0.0.1".to_string(), 18080)));
+        assert_eq!(shared.socks, Some(("127.0.0.1".to_string(), 18080)));
+        assert_eq!(parse_windows_proxy_server(""), ParsedWinProxy::default());
+        assert!(parse_windows_proxy_server("http=broken").http.is_none());
+    }
+
+    #[test]
+    fn builds_windows_snapshot_and_proxy_server() {
+        let state = WinInetProxyState {
+            proxy_enable: Some(1),
+            proxy_server: Some(
+                "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891".to_string(),
+            ),
+            proxy_override: Some("localhost;*.local;<local>".to_string()),
+            autoconfig_url: Some("http://wpad.example/proxy.pac".to_string()),
+            auto_detect: Some(1),
+        };
+        let snapshot = windows_service_from_state(&state).unwrap();
+        assert_eq!(snapshot.service, WINDOWS_PROXY_SERVICE);
+        assert!(snapshot.http.enabled);
+        assert_eq!(snapshot.http.port, 7890);
+        assert_eq!(snapshot.socks.port, 7891);
+        assert_eq!(snapshot.bypass, vec!["localhost", "*.local", "<local>"]);
+        assert!(snapshot.auto_proxy_enabled);
+        assert!(snapshot.auto_discovery_enabled);
+        let raw: WinInetProxyState =
+            serde_json::from_str(snapshot.raw_backend_state.as_deref().unwrap()).unwrap();
+        assert_eq!(raw, state);
+
+        let desired = ServiceProxyDesired {
+            http: Some(7890),
+            https: Some(7890),
+            socks: Some(7891),
+            bypass: vec!["localhost".to_string(), "127.0.0.1".to_string()],
+        };
+        assert_eq!(
+            windows_proxy_server_from_desired(&desired),
+            "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891"
+        );
+        let disabled = windows_service_from_state(&WinInetProxyState::default()).unwrap();
+        assert!(!disabled.http.enabled);
+        assert!(disabled.bypass.is_empty());
+    }
+
+    #[test]
+    fn parses_gnome_gsettings_values() {
+        let text = "\
+org.gnome.system.proxy mode 'manual'
+org.gnome.system.proxy ignore-hosts ['localhost', '127.0.0.0/8', '::1']
+org.gnome.system.proxy.http host '127.0.0.1'
+org.gnome.system.proxy.http port 7890
+org.gnome.system.proxy.http enabled true
+org.gnome.system.proxy.https host '127.0.0.1'
+org.gnome.system.proxy.https port 7890
+org.gnome.system.proxy.socks host '127.0.0.1'
+org.gnome.system.proxy.socks port 7891
+";
+        let entries = parse_gsettings_recursive(text);
+        assert_eq!(
+            gnome_get(&entries, GNOME_PROXY_SCHEMA, "mode"),
+            Some("'manual'")
+        );
+        assert_eq!(
+            gvariant_string_array(gnome_get(&entries, GNOME_PROXY_SCHEMA, "ignore-hosts").unwrap()),
+            vec!["localhost", "127.0.0.0/8", "::1"]
+        );
+        assert_eq!(gvariant_u16("7891"), 7891);
+        assert!(gvariant_bool("true"));
+        assert!(!gvariant_bool("false"));
+        let with_spaces = gvariant_string_array("['*.local', 'host with spaces', 'it\\'s ok']");
+        assert_eq!(with_spaces, vec!["*.local", "host with spaces", "it's ok"]);
+        let literal = gvariant_array_literal(&with_spaces);
+        assert_eq!(gvariant_string_array(&literal), with_spaces);
+        assert_eq!(gvariant_unquote("'manual'"), "manual");
+    }
+
+    #[test]
+    fn builds_gnome_snapshot_from_gsettings_entries() {
+        let entries = parse_gsettings_recursive(
+            "\
+org.gnome.system.proxy mode 'manual'
+org.gnome.system.proxy ignore-hosts ['localhost', '127.0.0.0/8']
+org.gnome.system.proxy.http host '127.0.0.1'
+org.gnome.system.proxy.http port 7890
+org.gnome.system.proxy.http enabled true
+org.gnome.system.proxy.https host '127.0.0.1'
+org.gnome.system.proxy.https port 7890
+org.gnome.system.proxy.socks host '127.0.0.1'
+org.gnome.system.proxy.socks port 7891
+",
+        );
+        let snapshot = gnome_service_from_entries(&entries).unwrap();
+        assert_eq!(snapshot.service, GNOME_PROXY_SERVICE);
+        assert!(snapshot.http.enabled);
+        assert_eq!(snapshot.http.server, "127.0.0.1");
+        assert_eq!(snapshot.https.port, 7890);
+        assert_eq!(snapshot.socks.port, 7891);
+        assert_eq!(snapshot.bypass, vec!["localhost", "127.0.0.0/8"]);
+        assert!(!snapshot.auto_proxy_enabled);
+        let raw: GnomeProxyState =
+            serde_json::from_str(snapshot.raw_backend_state.as_deref().unwrap()).unwrap();
+        assert_eq!(raw.entries, entries);
+
+        let none = gnome_service_from_entries(&parse_gsettings_recursive(
+            "org.gnome.system.proxy mode 'none'\n",
+        ))
+        .unwrap();
+        assert!(!none.http.enabled);
+        assert!(!none.auto_proxy_enabled);
     }
 }

@@ -460,6 +460,8 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = private;
     if let Some(parent) = path.parent() {
         create_private_dir(parent)?;
     }
