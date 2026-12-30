@@ -48,7 +48,7 @@
 3. **publish**（只在 `refs/tags/v*` 时运行，`needs: build`，`permissions: contents: write`）：
    - `actions/download-artifact@v4` 合并三平台资产；
    - `sha256sum * > SHA256SUMS.txt`；
-   - `gh release create "$GITHUB_REF_NAME" release-assets/* --title "Meow Desktop $GITHUB_REF_NAME" --generate-notes --verify-tag`。
+   - 幂等创建/更新 Release：若 `${GITHUB_REF_NAME}` 的 Release 不存在，则执行 `gh release create "$GITHUB_REF_NAME" release-assets/* --title "Meow Desktop $GITHUB_REF_NAME" --generate-notes --verify-tag`；若已存在（例如上一轮创建成功但上传中断），则用 `gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber` 覆盖上传资产，并在其仍为草稿时通过 `gh release edit "$GITHUB_REF_NAME" --draft=false` 正式发布。因此同一 tag 的工作流可以安全重跑。
 
 ## 3. 发布新版本步骤
 
