@@ -4,6 +4,8 @@ mod app;
 mod format;
 mod import;
 mod theme;
+#[cfg(target_os = "macos")]
+mod tray;
 
 use app::AppView;
 use gpui_kit::*;
@@ -44,33 +46,71 @@ fn main() {
         ..Default::default()
     });
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            theme::install(cx);
+    let application = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    #[cfg(target_os = "macos")]
+    application.on_reopen(app::show_main_window);
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        theme::install(cx);
 
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(90.), px(64.)),
-                    size: size(px(1280.), px(840.)),
-                })),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Meow Desktop".into()),
-                    ..Default::default()
-                }),
-                window_min_size: Some(size(px(1080.), px(720.))),
-                app_id: Some("io.meow.desktop".to_string()),
-                ..Default::default()
+        #[cfg(target_os = "macos")]
+        let (tray, tray_actions) = {
+            let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel();
+            let tray = match tray::TrayController::install(&initial, action_tx) {
+                Ok(tray) => Some(tray),
+                Err(error) => {
+                    eprintln!("meow-desktop: 无法安装 macOS 菜单栏托盘：{error}");
+                    None
+                }
             };
+            (tray, action_rx)
+        };
+        #[cfg(target_os = "macos")]
+        let tray_installed = tray.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let tray_installed = false;
 
-            gpui_kit::open_window(options, cx, move |window, cx| {
+        // Without a tray icon hiding the window would leave no way to get
+        // it back, so keep the old close-to-quit behavior as a fallback.
+        if !tray_installed {
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+        }
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(90.), px(64.)),
+                size: size(px(1280.), px(840.)),
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Meow Desktop".into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(1080.), px(720.))),
+            app_id: Some("io.meow.desktop".to_string()),
+            ..Default::default()
+        };
+
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            #[cfg(target_os = "macos")]
+            {
+                if tray_installed {
+                    // Hiding keeps the window, AppView and DesktopHandle
+                    // alive. Only the tray's Quit action (cx.quit) may
+                    // tear down the core and restore the system proxy.
+                    window.on_window_should_close(cx, |_window, cx| {
+                        cx.hide();
+                        false
+                    });
+                }
+                cx.new(|cx| AppView::new(core, initial, events, tray, tray_actions, window, cx))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
                 cx.new(|cx| AppView::new(core, initial, events, window, cx))
-            })
-            .detach_and_log_err(cx);
-        });
+            }
+        })
+        .detach_and_log_err(cx);
+    });
 }
 
 #[cfg(any(unix, windows))]

@@ -4,6 +4,8 @@
 use crate::format as fmt;
 use crate::import::read_yaml_file;
 use crate::theme;
+#[cfg(target_os = "macos")]
+use crate::tray::{ProxyAction, TrayAction, TrayController, proxy_action};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -87,6 +89,8 @@ pub struct AppView {
     log_level_filter: u8,
     log_paused: bool,
     connection_filter: u8,
+    #[cfg(target_os = "macos")]
+    tray: Option<TrayController>,
     _subscriptions: Vec<Subscription>,
     _quit: Subscription,
 }
@@ -96,6 +100,8 @@ impl AppView {
         core: DesktopHandle,
         snapshot: AppSnapshot,
         mut events: UnboundedReceiver<CoreEvent>,
+        #[cfg(target_os = "macos")] mut tray: Option<TrayController>,
+        #[cfg(target_os = "macos")] mut tray_actions: UnboundedReceiver<TrayAction>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -157,6 +163,27 @@ impl AppView {
         })
         .detach();
 
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(tray) = tray.as_mut() {
+                tray.sync(&snapshot);
+            }
+            cx.spawn(async move |this, cx| {
+                while let Some(action) = tray_actions.recv().await {
+                    if this
+                        .update(cx, |this, cx| {
+                            this.apply_tray_action(action, cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         Self {
             core,
             snapshot,
@@ -172,6 +199,8 @@ impl AppView {
             log_level_filter: 0,
             log_paused: false,
             connection_filter: 0,
+            #[cfg(target_os = "macos")]
+            tray,
             _subscriptions: subscriptions,
             _quit: quit,
         }
@@ -185,6 +214,8 @@ impl AppView {
                 }
                 self.snapshot = (*snapshot).clone();
                 self.normalize_selected_group();
+                #[cfg(target_os = "macos")]
+                self.sync_tray();
             }
             CoreEvent::Traffic(traffic) => {
                 self.snapshot.traffic = traffic.clone();
@@ -225,6 +256,28 @@ impl AppView {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_tray(&mut self) {
+        if let Some(tray) = self.tray.as_mut() {
+            tray.sync(&self.snapshot);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_tray_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
+        match action {
+            TrayAction::ShowWindow => show_main_window(cx),
+            TrayAction::ToggleProxy => {
+                match proxy_action(self.snapshot.core.phase, self.snapshot.proxy.phase) {
+                    Some(ProxyAction::Enable) => self.core.send(Command::EnableProxy),
+                    Some(ProxyAction::Disable) => self.core.send(Command::DisableProxy),
+                    None => {}
+                }
+            }
+            TrayAction::Quit => cx.quit(),
         }
     }
 
@@ -2639,6 +2692,17 @@ impl Render for AppView {
                             .child(div().flex_1().min_h(px(0.)).child(page)),
                     ),
             )
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn show_main_window(cx: &mut App) {
+    crate::tray::unhide_application();
+    cx.activate(true);
+    for window in cx.windows() {
+        let _ = window.update(cx, |_, window, _| {
+            window.activate_window();
+        });
     }
 }
 

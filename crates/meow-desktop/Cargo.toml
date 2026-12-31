@@ -16,3 +16,10 @@ gpui-kit = "=1.2.0"
 meow-desktop-core = { path = "../meow-desktop-core" }
 tokio.workspace = true
 time.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS menu bar tray (Phase 1). Other platforms keep their current behavior.
+tray-icon = { version = "0.27", default-features = false }
+png = "0.18"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication"] }

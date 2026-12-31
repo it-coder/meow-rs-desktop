@@ -12,6 +12,14 @@ They are distributed under their respective licenses (Apache-2.0, MIT, BSD and
 others). Cargo's dependency metadata and the respective crate packages contain
 the full license texts.
 
+## macOS menu bar tray
+
+The macOS build uses `tray-icon 0.27` and its `muda` menu dependency through the
+`tray_icon` crate, distributed under MIT OR Apache-2.0. PNG decoding for the
+built-in monochrome template icon uses `png 0.18` (MIT OR Apache-2.0). The
+`assets/tray-icon.png` artwork is generated for Meow Desktop from simple vector
+shapes and is covered by the project's MIT license.
+
 ## Geospatial rule databases
 
 `assets/geodata/Country.mmdb`, `GeoLite2-ASN.mmdb` and `geosite.dat` are

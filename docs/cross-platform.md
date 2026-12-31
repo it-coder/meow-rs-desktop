@@ -2,7 +2,7 @@
 
 > 基线：`main @ 2dd0b04`（tag `v0.1.0`）
 > 需求分支：`feat/cross-platform`
-> 范围：macOS / Windows / Linux 的源码、核心能力与打包脚本跨平台化；不包含新的网络协议、TUN/helper、托盘或自启。
+> 范围：macOS / Windows / Linux 的源码、核心能力与打包脚本跨平台化；macOS Phase 1 菜单栏托盘已加入。不包含新的网络协议、TUN/helper、Windows/Linux 托盘或自启。
 
 ## 1. 平台能力矩阵
 
@@ -14,8 +14,9 @@
 | 内置 geodata 种子 | `Contents/Resources/geodata` 或同目录 `geodata` | 同目录 `geodata` | 同目录 `geodata` |
 | 系统代理后端 | `networksetup`（HTTP/HTTPS/SOCKS + bypass，多网络服务，真实写入/恢复已在 arm64 未启用服务验证；Intel 使用同一后端代码） | WinINET 注册表（`ProxyEnable`/`ProxyServer`/`ProxyOverride`，单用户） | GNOME `gsettings`（`org.gnome.system.proxy` + 子 schema，原始键值快照） |
 | 系统代理快照/恢复/手动修改保护/崩溃恢复 | 已验证 | 核心控制器共用；WinINET 解析/构建有跨平台单元测试，真实注册表 I/O 未在 Windows 运行 | 核心控制器共用；GSettings 解析/构建有跨平台单元测试，真实 `gsettings` 未在 Linux 运行 |
+| 菜单栏 / 系统托盘 | **Phase 1 已实现并冒烟验证**：`tray-icon 0.27` 原生 `NSStatusItem`、模板图标、动态中文菜单、关窗隐藏、显示主窗口与托盘退出 | 未实现 | 未实现 |
 | 退出信号 | SIGINT/SIGTERM | 控制台 Ctrl+C/Ctrl+Break（`tokio::signal::ctrl_c`）+ 窗口关闭 | SIGINT/SIGTERM |
-| 窗口关闭 → 恢复系统代理并停止内核 | 已验证 | 共用 GPUI 关闭钩子 | 共用 GPUI 关闭钩子 |
+| 窗口关闭 / 真正退出 | 关窗隐藏应用，内核与系统代理保持；托盘“退出”或 Cmd+Q 等真正退出时恢复系统代理并停止内核（已验证关窗→隐藏→显示、托盘退出清理） | 共用 GPUI 关闭钩子：关窗即退出并清理 | 共用 GPUI 关闭钩子：关窗即退出并清理 |
 | 文件选择导入 YAML | GPUI `prompt_for_paths` | 同一 GPUI API | 同一 GPUI API |
 | 开发启动脚本 | `scripts/dev.sh` | `scripts/dev.ps1` 或 Git Bash `scripts/dev.sh` | `scripts/dev.sh` |
 | 发布构建/打包 | `scripts/build-release.sh` → `.app` | `scripts/build-release.ps1` → `.zip` | `scripts/build-release.sh` → `.tar.gz` |
@@ -80,7 +81,7 @@ pub trait SystemProxyBackend: Send + Sync {
 
 ### 2.5 其他跨平台适配
 
-- `main.rs` 信号监听：Unix 保持 SIGINT/SIGTERM；Windows 使用 `tokio::signal::ctrl_c()`（控制台 Ctrl+C/Ctrl+Break）；窗口关闭仍由 GPUI 关闭观察器触发退出与恢复。
+- `main.rs` 信号监听：Unix 保持 SIGINT/SIGTERM；Windows 使用 `tokio::signal::ctrl_c()`（控制台 Ctrl+C/Ctrl+Break）；非 macOS 或托盘不可用时窗口关闭仍由 GPUI 关闭观察器触发退出与恢复，macOS 托盘可用时关窗改为隐藏，详见 2.8。
 - Windows release 构建增加 `#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]`，避免发布版弹出控制台窗口；debug 构建保留终端日志。
 - `resolve_core_binary` / `resolve_geodata_dir` 均按可执行文件同目录解析：Windows 为 `meow.exe`，Linux 为 `meow`；geodata 在可执行文件旁 `geodata/` 或 macOS Bundle `../Resources/geodata`、开发时 `assets/geodata`。
 - 字体：等宽字体在 macOS/Linux/Windows 分别选用 Menlo / DejaVu Sans Mono / Consolas，其余字体由 GPUI 平台默认系统字体解析。
@@ -117,11 +118,34 @@ Linux 启动项 `Exec=meow-desktop` 要求 `meow-desktop` 在 `PATH` 中或从�
 - **最低系统版本**：GPUI Kit 1.2 官方安装文档要求 macOS 15 or later；Bundle `LSMinimumSystemVersion` 相应为 15.0。因此支持可运行 macOS 15+ 的 Intel Mac 及 Apple Silicon；无法升级到 macOS 15 的较老 Intel 机型不在当前支持范围（如需要支持旧系统需评估旧版 GPUI 或降级依赖并另行测试）。
 - **签名**：ad-hoc 签名会同时覆盖 Universal 内的两个架构 slice；正式分发仍需 Developer ID 签名 + 公证与 Universal 二进制。
 
+### 2.8 macOS 菜单栏托盘（Phase 1）
+
+- **实现位置**：`crates/meow-desktop/src/tray.rs`（macOS 专用，通过 `#[cfg(target_os = "macos")]` 接入 `main.rs` / `app.rs`）；依赖仅在 macOS 目标启用：`tray-icon 0.27`（关闭默认 Linux AppIndicator 特性）、`png 0.18`（解码内置模板 PNG）、`objc2 0.6` / `objc2-app-kit 0.3.2`（仅用于取消应用隐藏）。
+- **模板图标**：`assets/tray-icon.png` 为 36×36 RGBA 单色猫形模板（18 pt @2x），运行时以 `Icon::from_rgba_with_scale(..., 2.0)` 载入并通过 `with_icon_templated` 标记为 macOS template，系统按深浅色菜单栏自动着色；不依赖彩色应用图标。
+- **菜单结构**：
+
+  ```text
+  显示主窗口
+  ─────────
+  内核：运行中 / 正在启动… / 正在停止… / 已停止 / 启动异常     （只读，禁用）
+  系统代理：已开启 / 已关闭 / 正在开启… / 正在关闭… / 需要恢复 （只读，禁用）
+  开启代理 / 关闭代理 / 恢复系统代理 / 正在开启… / 正在关闭… / 内核加载中… / 内核处理中… / 内核未就绪
+  ─────────
+  退出 Meow Desktop
+  ```
+
+  可点击的代理菜单项启用条件与顶部主按钮一致：仅 `CorePhase::Running` 且 `ProxyPhase::Off` 时发 `EnableProxy`，`Running + On/Error` 时发 `DisableProxy`，其余禁用；菜单状态由 `AppView::apply_event` 收到结构性 `CoreEvent::Snapshot` 后调用 `TrayController::sync` 更新，无额外轮询。
+- **事件通路**：`muda::MenuEvent::set_event_handler` 将菜单动作发送到 Tokio 无界通道，`AppView` 的 GPUI foreground task 在主线程消费并执行 `TrayAction::{ShowWindow, ToggleProxy, Quit}`；`ToggleProxy` 在处理时按最新 `AppSnapshot` 解析为 `EnableProxy`/`DisableProxy`，避免陈旧动作。
+- **关窗隐藏而不销毁**：托盘安装成功时不再注册旧的 `on_window_closed -> cx.quit()`，改为在 `gpui_kit::open_window` 回调中注册 `window.on_window_should_close(cx, |_, cx| { cx.hide(); false })`；窗口、`AppView`、`DesktopHandle` 与常驻内核保持存活，系统代理状态不变。托盘创建失败时自动回退旧的关窗退出逻辑，避免没有托盘可用时窗口消失后无法恢复。
+- **显示主窗口**：`show_main_window` 先调用 `NSApplication::unhide`，再 `cx.activate(true)` 并对现有窗口调用 `activate_window()`；`Application::on_reopen` 复用同一函数，点击 Dock 图标也能恢复隐藏窗口。不会创建第二个 `AppView`/`DesktopHandle`。
+- **真正退出**：托盘“退出 Meow Desktop”只调用 `cx.quit()`，因此仍由现有 `on_app_quit` 调用 `DesktopHandle::shutdown_blocking(8s)`，依次恢复系统代理并停止 `meow` sidecar；不绕过清理直接 `std::process::exit`。Dock 仍在（`ActivationPolicy::Regular`），本阶段不做仅菜单栏模式。
+- **单测**：`cargo test -p meow-desktop` 增加 4 个测试，覆盖 Core/Proxy 阶段映射、菜单动作启用条件与标签、`MenuId` 路由，以及模板 PNG 尺寸/透明通道/眼睛镂空和 `tray_icon::Icon` 构造。
+
 ## 3. 验证记录
 
 ### 3.1 已执行并通过
 
-- **macOS 本机单元/集成测试**：`cargo test --workspace`（macOS arm64，Rust 1.100.1）—— **35 个通过、1 个 ignored**（ignored 为 macOS 真实 `networksetup` 未启用服务手工往返测试，之前已单独执行通过）；新增 Windows `ProxyServer` 解析、WinINET 快照构建、GNOME GSettings/GVariant 解析与快照构建 4 个跨平台单测，在所有宿主上编译并运行。`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- **macOS 本机单元/集成测试**：`cargo test --workspace`（macOS arm64，Rust 1.100.1）—— **39 个通过、1 个 ignored**（ignored 为 macOS 真实 `networksetup` 未启用服务手工往返测试，之前已单独执行通过）；含新增的 4 个 macOS 托盘单测（状态映射、菜单路由、模板 PNG/Icon），以及 Windows `ProxyServer` 解析、WinINET 快照构建、GNOME GSettings/GVariant 解析与快照构建 4 个跨平台单测。`cargo fmt --all -- --check`、`cargo metadata --locked --offline` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - **核心 crate Windows 交叉检查**：
 
 ```bash
@@ -139,6 +163,13 @@ cargo check -p meow-desktop-core --target x86_64-unknown-linux-gnu --all-targets
 通过（零 warning）。验证了 `LinuxGnomeSystemProxyBackend` 与 Linux 条件编译路径。
 
 - **macOS 回归**：已有系统代理/常驻内核/UI 测试继续通过；macOS 后端真实读写恢复仅在未启用的 Thunderbolt Bridge 上执行且已恢复（见 `always-on-validation.md`）。
+- **macOS 托盘 Phase 1（本机 arm64，debug driver + 模拟系统代理）**：
+  - `tray-icon 0.27` 在真实 GPUI/AppKit 主线程创建 `NSStatusItem`；CoreGraphics 窗口列表可见菜单栏项（layer 25、菜单栏区域 on-screen）。
+  - 程序调用原生 `performClose:` 关闭主窗口后：`lsappinfo` 显示应用 `Hidden=true`，主窗口不再 on-screen，菜单栏项继续 on-screen；`ShowWindow` 后 `Hidden=false`、主窗口恢复 on-screen。
+  - 通过托盘动作通道连续执行两次 `ToggleProxy`：截图 OCR 显示模拟后端先进入“系统代理 · 已开启”，再恢复“系统代理 · 已关闭”（期间内核保持运行）；`Quit` 动作后进程退出码 0、无 sidecar 残留、runtime 目录为空、无残留系统代理快照。
+  - driver 的 `quit` 也验证了现有 `cx.quit()` 清理流程。
+  - 说明：本机未授予终端辅助功能权限，未用真实鼠标点击菜单栏菜单项；`MenuEvent` 路由映射由单测覆盖，原生关闭/隐藏/显示/代理动作/退出由 driver 与临时调试钩子实机验证，建议在普通使用中人工点一次菜单栏里的“开启/关闭代理”“显示主窗口”“退出 Meow Desktop”确认交互。
+- **release 构建与启动冒烟**：`cargo build --release --locked -p meow-desktop` 通过（本机自定义工具链仍只有不影响产物运行的 `rust-objcopy` 可选 strip 警告）；隔离数据目录冷启动 release 二进制后，CoreGraphics 窗口列表显示菜单栏 `NSStatusItem`（layer 25）与主窗口均 on-screen，自动拉起同包解析到的 release `meow` sidecar；`SIGTERM` 后进程退出、无 sidecar/runtime 实例残留、无 `system_proxy_state.json`（未触碰真实系统代理）。
 - **Intel macOS 交叉构建与 Universal 产物（本机 Apple Silicon，Rust 1.100.1）**：
 
   ```text
@@ -166,13 +197,15 @@ cargo check -p meow-desktop-core --target x86_64-unknown-linux-gnu --all-targets
 - **Linux GNOME 系统代理真实写入**：`gsettings` 读取/写入/恢复需在 GNOME 会话实机测试；不同 GNOME 版本的 `org.gnome.system.proxy.*` key 集合可能不同，后端已按 schema 实际存在 key 适配，但仍需实机验收。KDE/XFCE 暂不支持自动系统代理。
 - **Windows/Linux 打包脚本**未在目标系统执行；Windows 包未做代码签名，Linux 包未做 AppImage/deb/rpm/Flatpak。
 - **macOS Intel 运行验收**：本机为 Apple Silicon 且无 Rosetta，Intel slice 的 GPU/Metal 渲染、原生文件选择器、`networksetup` 系统代理实际切换需在实体 Intel Mac 上确认；架构与签名层面已通过上述检查。
-- 保留原有平台限制：无 TUN、托盘、开机自启、后台常驻；不遵守系统代理的应用（终端等）不会自动被接管；**关闭代理后本地端口仍监听**（方案 A 语义）。
+- 保留原有平台限制：无 TUN、开机自启；Windows/Linux 暂无托盘；不遵守系统代理的应用（终端等）不会自动被接管；**关闭代理后本地端口仍监听**（方案 A 语义）。
+- **macOS 托盘人工验收项**：本阶段保留 Dock 图标（未切换 Accessory）；真实菜单栏鼠标点击、深浅色菜单栏图标观感与“退出后 Dock 图标消失”待人工确认；Intel 架构上的托盘同属编译/架构校验范围，未在实体 Intel Mac 运行。
 - Windows/Linux 的 UI 文案、图标（Windows exe 资源图标未嵌入）、文件选择器体验需实机确认。
 
 ## 4. 后续建议
 
-1. 在 Windows 与 Linux GNOME CI/开发机执行 `cargo test --workspace`、`scripts/build-release.*` 与真实系统代理开关验收；Windows 增加 MSVC 资源构建与 exe 图标资源。
-2. 增加 Windows/Linux 的 GPUI 无头 UI 集成测试与安装包安装/卸载测试。
-3. 按需增加 KDE（`kwriteconfig`/`kioslaverc`）等其他桌面系统代理后端。
-4. TUN 模式各自需要平台特权 helper：Windows Wintun/WinTun、Linux `/dev/net/tun`+策略路由、macOS NetworkExtension/utun；另行立项与安全评审。
-5. 为三个平台加入代码签名/公证/包管理器分发与自动更新通道。
+1. 在 macOS 上人工确认菜单栏菜单项点击与深浅色模板图标；后续可增加状态变化时更新模板图标/角标、快速切换配置档案子菜单、Accessory 仅菜单栏模式等增强。
+2. 在 Windows 与 Linux GNOME CI/开发机执行 `cargo test --workspace`、`scripts/build-release.*` 与真实系统代理开关验收；Windows 增加 MSVC 资源构建与 exe 图标资源，并为 Windows/Linux 设计各自托盘后端。
+3. 增加 Windows/Linux 的 GPUI 无头 UI 集成测试与安装包安装/卸载测试。
+4. 按需增加 KDE（`kwriteconfig`/`kioslaverc`）等其他桌面系统代理后端。
+5. TUN 模式各自需要平台特权 helper：Windows Wintun/WinTun、Linux `/dev/net/tun`+策略路由、macOS NetworkExtension/utun；另行立项与安全评审。
+6. 为三个平台加入代码签名/公证/包管理器分发与自动更新通道。
