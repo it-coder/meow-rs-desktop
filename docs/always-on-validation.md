@@ -52,6 +52,7 @@ ProxyPhase: Off → Enabling → On → Disabling → Off
   - `global-proxy-toggle`：依据 `(core.phase, proxy.phase)` 显示“开启代理 / 正在开启… / 关闭代理 / 正在关闭… / 恢复系统代理 / 内核加载中… / 内核未就绪”。
   - 内核 `Faulted/Stopped` 时出现 `reload-kernel`“重载内核”按钮。
 - 概览：
+  - 顶部状态徽标显示系统代理运行态：“系统代理 · 已开启/已关闭/处理中/需要恢复”。
   - 主按钮 `proxy-toggle` 仅发送系统代理命令；hero 文案区分“内核已就绪（代理未开启）/ 代理已生效 / 正在开启/关闭 / 需恢复 / 内核加载中/异常”。
   - 状态徽标同时展示“系统代理 · 已开启/已关闭/处理中/需要恢复”、实际监听端点、模式与配置档案、局域网可见性。
   - 概览展示系统代理错误卡片（`ProxyPhase::Error`）与系统代理提示（PAC/仅 SOCKS 等 warning）。

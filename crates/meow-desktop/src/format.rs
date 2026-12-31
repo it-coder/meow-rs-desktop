@@ -1,6 +1,6 @@
 //! Small presentation formatters kept free of kernel or UI dependencies.
 
-use meow_desktop_core::{ConfigSummary, CorePhase, LogLevel, ProfileSummary};
+use meow_desktop_core::{ConfigSummary, CorePhase, LogLevel, ProfileSummary, ProxyPhase};
 
 pub fn bytes(value: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -93,6 +93,24 @@ pub fn phase_color(phase: CorePhase) -> u32 {
         CorePhase::Starting | CorePhase::Stopping => crate::theme::WARNING,
         CorePhase::Faulted => crate::theme::DANGER,
         CorePhase::Stopped => crate::theme::MUTED_LIGHT,
+    }
+}
+
+pub fn proxy_phase_label(phase: ProxyPhase) -> &'static str {
+    match phase {
+        ProxyPhase::On => "已开启",
+        ProxyPhase::Enabling | ProxyPhase::Disabling => "处理中",
+        ProxyPhase::Error => "需要恢复",
+        ProxyPhase::Off => "已关闭",
+    }
+}
+
+pub fn proxy_phase_color(phase: ProxyPhase) -> u32 {
+    match phase {
+        ProxyPhase::On => crate::theme::SUCCESS,
+        ProxyPhase::Enabling | ProxyPhase::Disabling => crate::theme::WARNING,
+        ProxyPhase::Error => crate::theme::DANGER,
+        ProxyPhase::Off => crate::theme::MUTED_LIGHT,
     }
 }
 
@@ -226,6 +244,13 @@ mod tests {
         assert_eq!(rule_kind("CustomRule"), "CUSTOMRULE");
         assert_eq!(phase_label(CorePhase::Running), "运行中");
         assert_eq!(phase_label(CorePhase::Faulted), "异常");
+        assert_eq!(proxy_phase_label(ProxyPhase::On), "已开启");
+        assert_eq!(proxy_phase_label(ProxyPhase::Enabling), "处理中");
+        assert_eq!(proxy_phase_label(ProxyPhase::Disabling), "处理中");
+        assert_eq!(proxy_phase_label(ProxyPhase::Error), "需要恢复");
+        assert_eq!(proxy_phase_label(ProxyPhase::Off), "已关闭");
+        assert_eq!(proxy_phase_color(ProxyPhase::On), crate::theme::SUCCESS);
+        assert_eq!(proxy_phase_color(ProxyPhase::Error), crate::theme::DANGER);
     }
 
     #[test]

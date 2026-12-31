@@ -502,12 +502,8 @@ impl AppView {
 
         let phase = self.snapshot.core.phase;
         let proxy_phase = self.snapshot.proxy.phase;
-        let (proxy_state_label, proxy_state_color) = match proxy_phase {
-            ProxyPhase::On => ("已开启", theme::SUCCESS),
-            ProxyPhase::Enabling | ProxyPhase::Disabling => ("处理中", theme::WARNING),
-            ProxyPhase::Error => ("需要恢复", theme::DANGER),
-            ProxyPhase::Off => ("已关闭", theme::MUTED_LIGHT),
-        };
+        let proxy_state_label = fmt::proxy_phase_label(proxy_phase);
+        let proxy_state_color = fmt::proxy_phase_color(proxy_phase);
         let active_name = self
             .snapshot
             .active_profile()
@@ -649,11 +645,11 @@ impl AppView {
             (CorePhase::Faulted | CorePhase::Stopped, _) => ("内核未就绪", None),
         };
         let reload_needed = matches!(phase, CorePhase::Faulted | CorePhase::Stopped);
-        let status_bg = match phase {
-            CorePhase::Running => theme::SUCCESS_SOFT,
-            CorePhase::Faulted => theme::DANGER_SOFT,
-            CorePhase::Starting | CorePhase::Stopping => theme::WARNING_SOFT,
-            CorePhase::Stopped => theme::SOFT,
+        let proxy_status_bg = match proxy_phase {
+            ProxyPhase::On => theme::SUCCESS_SOFT,
+            ProxyPhase::Enabling | ProxyPhase::Disabling => theme::WARNING_SOFT,
+            ProxyPhase::Error => theme::DANGER_SOFT,
+            ProxyPhase::Off => theme::SOFT,
         };
         v_flex()
             .w_full()
@@ -696,20 +692,23 @@ impl AppView {
                                     .px(px(11.))
                                     .py(px(6.))
                                     .rounded_full()
-                                    .bg(rgb(status_bg))
+                                    .bg(rgb(proxy_status_bg))
                                     .child(
                                         div()
                                             .w(px(7.))
                                             .h(px(7.))
                                             .rounded_full()
-                                            .bg(rgb(fmt::phase_color(phase))),
+                                            .bg(rgb(fmt::proxy_phase_color(proxy_phase))),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT))
-                                            .child(fmt::phase_label(phase)),
+                                            .child(format!(
+                                                "系统代理 · {}",
+                                                fmt::proxy_phase_label(proxy_phase)
+                                            )),
                                     ),
                             )
                             .child(
@@ -832,16 +831,14 @@ impl AppView {
         };
 
         let mut hero_chips = Vec::new();
-        let (proxy_chip_text, proxy_chip_fg, proxy_chip_bg) = match proxy_phase {
-            ProxyPhase::On => ("系统代理  ·  已开启", theme::SUCCESS, theme::SUCCESS_SOFT),
-            ProxyPhase::Enabling | ProxyPhase::Disabling => {
-                ("系统代理  ·  处理中", theme::WARNING, theme::WARNING_SOFT)
-            }
-            ProxyPhase::Error => ("系统代理  ·  需要恢复", theme::DANGER, theme::DANGER_SOFT),
-            ProxyPhase::Off => ("系统代理  ·  已关闭", theme::CREAM, theme::INK_SOFT),
+        let (proxy_chip_fg, proxy_chip_bg) = match proxy_phase {
+            ProxyPhase::On => (theme::SUCCESS, theme::SUCCESS_SOFT),
+            ProxyPhase::Enabling | ProxyPhase::Disabling => (theme::WARNING, theme::WARNING_SOFT),
+            ProxyPhase::Error => (theme::DANGER, theme::DANGER_SOFT),
+            ProxyPhase::Off => (theme::CREAM, theme::INK_SOFT),
         };
         hero_chips.push(hero_chip(
-            proxy_chip_text.to_string(),
+            format!("系统代理  ·  {}", fmt::proxy_phase_label(proxy_phase)),
             proxy_chip_fg,
             proxy_chip_bg,
         ));
