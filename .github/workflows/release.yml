@@ -171,11 +171,23 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-assets/* \
-            --title "Meow Desktop ${GITHUB_REF_NAME}" \
-            --generate-notes \
-            --verify-tag
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; uploading assets with --clobber."
+            gh release upload "$tag" release-assets/* --clobber
+            # A previous attempt may have left a draft release behind.
+            if [ "$(gh release view "$tag" --json isDraft --jq '.isDraft')" = "true" ]; then
+              gh release edit "$tag" --draft=false
+            fi
+          else
+            gh release create "$tag" release-assets/* \
+              --title "Meow Desktop $tag" \
+              --generate-notes \
+              --verify-tag
+          fi
