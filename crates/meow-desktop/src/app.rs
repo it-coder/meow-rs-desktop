@@ -1497,6 +1497,10 @@ impl AppView {
             .w(px(246.))
             .h_full()
             .flex_shrink_0()
+            // `card()` is a block-level div; without flex column the scroll
+            // child's flex_1/min_h(0) cannot bound its height to the viewport.
+            .flex()
+            .flex_col()
             .p(px(14.))
             .gap_2()
             .child(
@@ -1749,6 +1753,10 @@ impl AppView {
                     .w_full()
                     .flex_1()
                     .min_h(px(0.))
+                    // Make the node card a flex column so nodes-scroll takes
+                    // the remaining height and scrolls instead of growing.
+                    .flex()
+                    .flex_col()
                     .p(px(12.))
                     .gap_2()
                     .child(
